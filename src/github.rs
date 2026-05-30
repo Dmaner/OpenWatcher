@@ -1,26 +1,31 @@
-use anyhow::{Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, LINK, USER_AGENT};
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 
-use crate::models::{GitHubIssue, GitHubPullRequest};
+use crate::models::{GitHubIssue, GitHubPullRequest, WatcherError};
 
-const GITHUB_API_BASE: &str = "https://api.github.com";
+const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+const MAX_RETRY_ATTEMPTS: u32 = 3;
 
 pub struct GitHubClient {
     client: Client,
     token: String,
+    base_url: String,
 }
 
 impl GitHubClient {
-    pub fn new(token: String) -> Result<Self> {
+    pub fn new(token: String) -> Result<Self, WatcherError> {
+        Self::with_base_url(token, DEFAULT_GITHUB_API_BASE.to_string())
+    }
+
+    pub fn with_base_url(token: String, base_url: String) -> Result<Self, WatcherError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent("watcher-cli/0.1.0")
             .build()
-            .context("Failed to create HTTP client")?;
-        Ok(Self { client, token })
+            .map_err(|e| WatcherError::Network(format!("Failed to create HTTP client: {}", e)))?;
+        Ok(Self { client, token, base_url })
     }
 
     fn auth_headers(&self) -> HeaderMap {
@@ -34,15 +39,15 @@ impl GitHubClient {
         headers
     }
 
-    pub async fn get_repo(&self, owner: &str, repo: &str) -> Result<Response> {
-        let url = format!("{}/repos/{}/{}", GITHUB_API_BASE, owner, repo);
+    pub async fn get_repo(&self, owner: &str, repo: &str) -> Result<Response, WatcherError> {
+        let url = format!("{}/repos/{}/{}", self.base_url, owner, repo);
         let resp = self
             .client
             .get(&url)
             .headers(self.auth_headers())
             .send()
             .await
-            .with_context(|| format!("Failed to fetch repo {}/{}", owner, repo))?;
+            .map_err(|e| WatcherError::Network(format!("Failed to fetch repo {}/{}: {}", owner, repo, e)))?;
         Ok(resp)
     }
 
@@ -52,10 +57,10 @@ impl GitHubClient {
         repo: &str,
         since: &str,
         etag: Option<&str>,
-    ) -> Result<(Vec<GitHubIssue>, Option<String>)> {
+    ) -> Result<(Vec<GitHubIssue>, Option<String>), WatcherError> {
         let url = format!(
             "{}/repos/{}/{}/issues?state=all&sort=updated&direction=asc&per_page=100&since={}",
-            GITHUB_API_BASE, owner, repo, since
+            self.base_url, owner, repo, since
         );
         self.fetch_paginated::<GitHubIssue>(&url, etag).await
     }
@@ -65,10 +70,10 @@ impl GitHubClient {
         owner: &str,
         repo: &str,
         etag: Option<&str>,
-    ) -> Result<(Vec<GitHubPullRequest>, Option<String>)> {
+    ) -> Result<(Vec<GitHubPullRequest>, Option<String>), WatcherError> {
         let url = format!(
             "{}/repos/{}/{}/pulls?state=all&sort=updated&direction=asc&per_page=100",
-            GITHUB_API_BASE, owner, repo
+            self.base_url, owner, repo
         );
         self.fetch_paginated::<GitHubPullRequest>(&url, etag).await
     }
@@ -77,10 +82,11 @@ impl GitHubClient {
         &self,
         start_url: &str,
         etag: Option<&str>,
-    ) -> Result<(Vec<T>, Option<String>)> {
+    ) -> Result<(Vec<T>, Option<String>), WatcherError> {
         let mut all_items = Vec::new();
         let mut next_url = Some(start_url.to_string());
         let mut new_etag: Option<String> = None;
+        let mut retry_count = 0u32;
 
         let mut headers = self.auth_headers();
         if let Some(tag) = etag {
@@ -94,40 +100,49 @@ impl GitHubClient {
                 .headers(headers.clone())
                 .send()
                 .await
-                .with_context(|| format!("Failed to fetch {}", url))?;
+                .map_err(|e| WatcherError::Network(format!("Failed to fetch {}: {}", url, e)))?;
 
-            if attempt.status() == StatusCode::NOT_MODIFIED {
+            let status = attempt.status();
+
+            if status == StatusCode::NOT_MODIFIED {
                 return Ok((all_items, etag.map(String::from)));
             }
 
-            if attempt.status() == StatusCode::FORBIDDEN
-                || attempt.status() == StatusCode::TOO_MANY_REQUESTS
-            {
+            if status == StatusCode::UNAUTHORIZED {
+                return Err(WatcherError::Auth(
+                    "GitHub authentication failed (HTTP 401). Check your token with 'watcher config set github-token <token>' or the WATCHER_GITHUB_TOKEN env var.".to_string(),
+                ));
+            }
+
+            if status == StatusCode::FORBIDDEN {
+                return Err(WatcherError::Auth(
+                    "GitHub access forbidden (HTTP 403). Your token may not have access to this repository or may have exceeded rate limits.".to_string(),
+                ));
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                retry_count += 1;
+                if retry_count > MAX_RETRY_ATTEMPTS {
+                    return Err(WatcherError::Network(
+                        "GitHub rate limit exhausted after retries. Try again later.".to_string(),
+                    ));
+                }
                 let retry_after = attempt
                     .headers()
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(60);
-                if retry_after > 300 {
-                    return Err(anyhow::anyhow!(
-                        "GitHub rate limit exceeded. Retry after {} seconds.",
-                        retry_after
-                    ));
-                }
                 tokio::time::sleep(Duration::from_secs(retry_after.max(1))).await;
                 next_url = Some(url);
                 continue;
             }
 
-            if !attempt.status().is_success() {
-                let status = attempt.status();
-                let _body = attempt.text().await.unwrap_or_default();
-                return Err(anyhow::anyhow!(
-                    "GitHub API error: HTTP {} for {}. Response body redacted to avoid leaking auth data.",
-                    status,
-                    start_url
-                ));
+            if !status.is_success() {
+                return Err(WatcherError::Network(format!(
+                    "GitHub API error: HTTP {} for repository. Response body redacted to avoid leaking auth data.",
+                    status
+                )));
             }
 
             if new_etag.is_none() {
@@ -142,7 +157,7 @@ impl GitHubClient {
             let items: Vec<T> = attempt
                 .json()
                 .await
-                .with_context(|| format!("Failed to parse JSON from {}", url))?;
+                .map_err(|e| WatcherError::Network(format!("Failed to parse GitHub response: {}", e)))?;
             all_items.extend(items);
 
             next_url = parse_next_link(&link_headers);
@@ -167,21 +182,27 @@ fn parse_next_link(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-pub fn extract_owner_repo(url: &str) -> Result<(String, String)> {
+pub fn extract_owner_repo(url: &str) -> Result<(String, String), WatcherError> {
     let cleaned = url
         .trim_end_matches('/')
         .trim_end_matches(".git")
         .to_string();
 
-    let path = if let Some(idx) = cleaned.find("github.com/") {
-        &cleaned[idx + "github.com/".len()..]
-    } else {
-        return Err(anyhow::anyhow!("Not a valid GitHub URL: {}", url));
-    };
+    let host_end = cleaned
+        .find("github.com/")
+        .ok_or_else(|| WatcherError::Usage(format!("Not a valid GitHub URL: {}", url)))?;
+    let path = &cleaned[host_end + "github.com/".len()..];
+    let path = path.trim_end_matches('/');
 
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
-        return Err(anyhow::anyhow!("Not a valid GitHub repository URL: {}", url));
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() != 2 {
+        return Err(WatcherError::Usage(format!(
+            "Not a valid GitHub repository URL: {}. Expected format: https://github.com/owner/repo",
+            url
+        )));
+    }
+    if parts[0].is_empty() || parts[1].is_empty() {
+        return Err(WatcherError::Usage("Repository owner and name must not be empty.".to_string()));
     }
 
     Ok((parts[0].to_string(), parts[1].to_string()))
@@ -209,6 +230,12 @@ mod tests {
             extract_owner_repo("https://github.com/owner/repo.git").unwrap(),
             ("owner".to_string(), "repo".to_string())
         );
+    }
+
+    #[test]
+    fn test_extract_owner_repo_rejects_extra_segments() {
+        assert!(extract_owner_repo("https://github.com/owner/repo/settings").is_err());
+        assert!(extract_owner_repo("https://github.com/owner/repo/issues/1").is_err());
     }
 
     #[test]

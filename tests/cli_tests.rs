@@ -86,4 +86,54 @@ mod tests {
             .assert()
             .failure();
     }
+
+    #[test]
+    fn test_init_rejects_path_traversal() {
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg("../escape")
+            .assert()
+            .failure();
+    }
+
+    #[test]
+    fn test_init_rejects_shell_metacharacters() {
+        let metachars = ["a;b", "a&&b", "a|b", "a$b", "a`b"];
+        for name in &metachars {
+            let mut cmd = Command::cargo_bin("watcher").unwrap();
+            cmd.arg("init")
+                .arg(name)
+                .assert()
+                .failure();
+        }
+    }
+
+    #[test]
+    fn test_source_rejects_extra_path_segments() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("source")
+            .arg("add")
+            .arg("https://github.com/owner/repo/settings")
+            .assert()
+            .failure();
+    }
+
+    #[test]
+    fn test_init_accepts_absolute_path() {
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg("/tmp/escape-test")
+            .assert()
+            .success();
+    }
 }

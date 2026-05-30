@@ -1,7 +1,6 @@
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::models::LlmConfig;
+use crate::models::{LlmConfig, WatcherError};
 
 #[derive(Debug, Serialize)]
 struct ChatRequest {
@@ -29,7 +28,7 @@ struct Choice {
 
 #[derive(Debug, Deserialize)]
 struct ChoiceMessage {
-    content: String,
+    content: Option<String>,
 }
 
 pub struct LlmClient {
@@ -38,30 +37,28 @@ pub struct LlmClient {
 }
 
 impl LlmClient {
-    pub fn new(config: LlmConfig) -> Result<Self> {
+    pub fn new(mut config: LlmConfig) -> Result<Self, WatcherError> {
+        if let Ok(env_key) = std::env::var("WATCHER_LLM_API_KEY") {
+            config.api_key = env_key;
+        }
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()
-            .context("Failed to create LLM HTTP client")?;
+            .map_err(|e| WatcherError::Config(format!("Failed to create LLM HTTP client: {}", e)))?;
         Ok(Self { config, http })
     }
 
-    pub async fn generate_summary(&self, prompt: &str, delta_content: &str) -> Result<String> {
-        let system_msg = format!(
-            "You are a technical analyst tracking open-source project changes. {}\n\nAnalyze the following activity and generate a structured report in Markdown.",
-            prompt
-        );
-
+    pub async fn generate_summary(&self, system_prompt: &str, user_content: &str) -> Result<String, WatcherError> {
         let request = ChatRequest {
             model: self.config.model.clone(),
             messages: vec![
                 Message {
                     role: "system".to_string(),
-                    content: system_msg,
+                    content: system_prompt.to_string(),
                 },
                 Message {
                     role: "user".to_string(),
-                    content: delta_content.to_string(),
+                    content: user_content.to_string(),
                 },
             ],
             max_tokens: 2000,
@@ -77,24 +74,35 @@ impl LlmClient {
             .json(&request)
             .send()
             .await
-            .with_context(|| format!("LLM API request failed: {}", url))?;
+            .map_err(|e| WatcherError::Network(format!("LLM API request failed: {}", e)))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            return Err(anyhow::anyhow!(
-                "LLM API returned HTTP {}. Check your API key, base URL, and model name.",
+            return Err(WatcherError::Network(format!(
+                "LLM API returned HTTP {}. Check your API key, base URL, and model name with 'watcher config get llm.provider'.",
                 status
-            ));
+            )));
         }
 
         let body: ChatResponse = resp
             .json()
             .await
-            .context("Failed to parse LLM response")?;
+            .map_err(|e| WatcherError::Network(format!("Failed to parse LLM response: {}", e)))?;
 
-        body.choices
+        let content = body
+            .choices
             .first()
-            .map(|c| c.message.content.clone())
-            .ok_or_else(|| anyhow::anyhow!("LLM returned an empty response"))
+            .and_then(|c| c.message.content.as_deref())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if content.is_empty() {
+            return Err(WatcherError::Network(
+                "LLM returned an empty response. The model may not support the request format.".to_string(),
+            ));
+        }
+
+        Ok(content)
     }
 }

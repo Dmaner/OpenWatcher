@@ -1,4 +1,3 @@
-use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::fs;
@@ -7,11 +6,17 @@ use std::path::Path;
 
 use crate::config::atomic_write;
 use crate::github::GitHubClient;
-use crate::models::NormalizedEvent;
-use crate::timewindow;
+use crate::models::{GitHubIssue, GitHubPullRequest, NormalizedEvent, WatcherError};
 
 pub struct Collector {
     client: GitHubClient,
+}
+
+pub struct CollectionResult {
+    pub events: Vec<NormalizedEvent>,
+    pub etag: Option<String>,
+    pub raw_issues: Vec<GitHubIssue>,
+    pub raw_prs: Vec<GitHubPullRequest>,
 }
 
 impl Collector {
@@ -19,73 +24,73 @@ impl Collector {
         Self { client }
     }
 
-    pub async fn collect_issues(
+    pub async fn collect(
         &self,
         owner: &str,
         repo: &str,
         window_start: DateTime<Utc>,
         window_end: DateTime<Utc>,
         etag: Option<&str>,
-    ) -> Result<(Vec<NormalizedEvent>, Option<String>)> {
-        let since = timewindow::format_iso8601(window_start);
-        let (issues, new_etag) = self.client.fetch_issues(owner, repo, &since, etag).await?;
+    ) -> Result<CollectionResult, WatcherError> {
+        let since = window_start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-        let events: Vec<NormalizedEvent> = issues
+        let (issues, issues_etag) = self.client.fetch_issues(owner, repo, &since, etag).await?;
+        let (prs, prs_etag) = self.client.fetch_pull_requests(owner, repo, etag).await?;
+
+        let issue_events: Vec<NormalizedEvent> = issues
             .iter()
             .filter(|i| i.pull_request.is_none())
-            .filter(|i| {
-                if let Ok(updated) = chrono::DateTime::parse_from_rfc3339(&i.updated_at) {
-                    let updated_utc = updated.with_timezone(&Utc);
-                    updated_utc >= window_start && updated_utc < window_end
-                } else {
-                    false
-                }
-            })
+            .filter(|i| in_window(&i.updated_at, window_start, window_end))
             .map(NormalizedEvent::from_issue)
             .collect();
 
-        Ok((events, new_etag))
-    }
-
-    pub async fn collect_prs(
-        &self,
-        owner: &str,
-        repo: &str,
-        window_start: DateTime<Utc>,
-        window_end: DateTime<Utc>,
-        etag: Option<&str>,
-    ) -> Result<(Vec<NormalizedEvent>, Option<String>)> {
-        let (prs, new_etag) = self.client.fetch_pull_requests(owner, repo, etag).await?;
-
-        let events: Vec<NormalizedEvent> = prs
+        let pr_events: Vec<NormalizedEvent> = prs
             .iter()
-            .filter(|pr| {
-                if let Ok(updated) = chrono::DateTime::parse_from_rfc3339(&pr.updated_at) {
-                    let updated_utc = updated.with_timezone(&Utc);
-                    updated_utc >= window_start && updated_utc < window_end
-                } else {
-                    false
-                }
-            })
+            .filter(|pr| in_window(&pr.updated_at, window_start, window_end))
             .map(NormalizedEvent::from_pr)
             .collect();
 
-        Ok((events, new_etag))
+        let mut events = issue_events;
+        events.extend(pr_events);
+
+        let etag = issues_etag.or(prs_etag);
+
+        Ok(CollectionResult {
+            events,
+            etag,
+            raw_issues: issues,
+            raw_prs: prs,
+        })
     }
 
-    pub fn save_raw(&self, source_dir: &Path, date_str: &str, events: &[NormalizedEvent]) -> Result<()> {
+    pub fn save_raw(
+        &self,
+        source_dir: &Path,
+        date_str: &str,
+        issues: &[GitHubIssue],
+        prs: &[GitHubPullRequest],
+    ) -> Result<(), WatcherError> {
         let raw_dir = source_dir.join("raw");
         fs::create_dir_all(&raw_dir)
-            .with_context(|| format!("Failed to create raw directory: {}", raw_dir.display()))?;
+            .map_err(|e| WatcherError::Config(format!("Failed to create raw directory: {}", e)))?;
         let path = raw_dir.join(format!("{}.json", date_str));
-        let mut file = if path.exists() {
-            fs::OpenOptions::new().append(true).open(&path)?
-        } else {
-            fs::File::create(&path)?
-        };
-        for event in events {
-            let line = serde_json::to_string(event)?;
-            writeln!(file, "{}", line)?;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| WatcherError::Config(format!("Failed to open raw file: {}", e)))?;
+
+        for issue in issues {
+            let line = serde_json::to_string(issue)
+                .map_err(|e| WatcherError::Config(format!("Failed to serialize issue: {}", e)))?;
+            writeln!(file, "{}", line)
+                .map_err(|e| WatcherError::Config(format!("Failed to write raw data: {}", e)))?;
+        }
+        for pr in prs {
+            let line = serde_json::to_string(pr)
+                .map_err(|e| WatcherError::Config(format!("Failed to serialize PR: {}", e)))?;
+            writeln!(file, "{}", line)
+                .map_err(|e| WatcherError::Config(format!("Failed to write raw data: {}", e)))?;
         }
         Ok(())
     }
@@ -95,14 +100,10 @@ impl Collector {
         source_dir: &Path,
         date_str: &str,
         events: &[NormalizedEvent],
-    ) -> Result<()> {
-        if events.is_empty() {
-            return self.write_empty_log(source_dir, date_str);
-        }
-
+    ) -> Result<(), WatcherError> {
         let logs_dir = source_dir.join("logs");
         fs::create_dir_all(&logs_dir)
-            .with_context(|| format!("Failed to create logs directory: {}", logs_dir.display()))?;
+            .map_err(|e| WatcherError::Config(format!("Failed to create logs directory: {}", e)))?;
         let path = logs_dir.join(format!("{}.md", date_str));
 
         let existing_ids = read_existing_node_ids(&path);
@@ -112,40 +113,52 @@ impl Collector {
             .collect();
 
         if new_events.is_empty() {
+            if !path.exists() {
+                atomic_write(&path, &format!("# {} - No Activity\n\nNo updates found for this period.\n", date_str))
+                    .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
+            }
             return Ok(());
         }
 
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)?;
+            .open(&path)
+            .map_err(|e| WatcherError::Config(format!("Failed to open log file: {}", e)))?;
 
         for event in &new_events {
             writeln!(
                 file,
                 "## {} #{} {}",
                 event.event_type, event.number, event.title
-            )?;
-            writeln!(file, "- State: {}", event.state)?;
+            )
+            .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
+            writeln!(file, "<!-- node_id: {} -->", event.node_id)
+                .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
+            writeln!(file, "- State: {}", event.state)
+                .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
             if !event.labels.is_empty() {
-                writeln!(file, "- Labels: {}", event.labels.join(", "))?;
+                writeln!(file, "- Labels: {}", event.labels.join(", "))
+                    .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
             }
-            writeln!(file, "- Updated: {}", event.updated_at)?;
-            writeln!(file, "- URL: {}", event.html_url)?;
-            writeln!(file)?;
+            writeln!(file, "- Updated: {}", event.updated_at)
+                .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
+            writeln!(file, "- URL: {}", event.html_url)
+                .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
+            writeln!(file)
+                .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
         }
 
         Ok(())
     }
+}
 
-    fn write_empty_log(&self, source_dir: &Path, date_str: &str) -> Result<()> {
-        let logs_dir = source_dir.join("logs");
-        fs::create_dir_all(&logs_dir)?;
-        let path = logs_dir.join(format!("{}.md", date_str));
-        if !path.exists() {
-            atomic_write(&path, &format!("# {} - No Activity\n\nNo updates found for this period.\n", date_str))?;
-        }
-        Ok(())
+fn in_window(updated_at: &str, window_start: DateTime<Utc>, window_end: DateTime<Utc>) -> bool {
+    if let Ok(updated) = chrono::DateTime::parse_from_rfc3339(updated_at) {
+        let updated_utc = updated.with_timezone(&Utc);
+        updated_utc >= window_start && updated_utc < window_end
+    } else {
+        false
     }
 }
 
@@ -159,11 +172,10 @@ fn read_existing_node_ids(path: &Path) -> HashSet<String> {
     };
     let mut ids = HashSet::new();
     for line in content.lines() {
-        if line.starts_with("## ") {
-            if let Some(rest) = line.strip_prefix("## ") {
-                if let Some(id_part) = rest.split_whitespace().nth(1) {
-                    ids.insert(id_part.to_string());
-                }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("<!-- node_id: ") {
+            if let Some(end) = rest.find(" -->") {
+                ids.insert(rest[..end].to_string());
             }
         }
     }
@@ -176,41 +188,88 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn test_save_and_dedup_delta_log() {
+    fn test_dedup_by_node_id_metadata() {
         let dir = TempDir::new().unwrap();
         let source_dir = dir.path().join("test-source");
         let logs_dir = source_dir.join("logs");
         fs::create_dir_all(&logs_dir).unwrap();
-
-        let events = vec![NormalizedEvent {
-            node_id: "node-1".to_string(),
-            event_type: "issue".to_string(),
-            number: 1,
-            title: "Test Issue".to_string(),
-            state: "open".to_string(),
-            labels: vec!["bug".to_string()],
-            updated_at: "2026-05-30T10:00:00Z".to_string(),
-            html_url: "https://github.com/test/repo/issues/1".to_string(),
-        }];
-
-        // We can't easily test with Collector without a real client, but test dedup logic
-        // Save twice and check no duplicates
-        let date_str = "2026-05-30";
+        let date_str = "2026-05-31";
         let log_path = logs_dir.join(format!("{}.md", date_str));
 
-        // First write
+        // Write a log entry with the production format including node_id metadata
         let mut file = fs::File::create(&log_path).unwrap();
-        writeln!(file, "## issue node-1 Test Issue").unwrap();
+        writeln!(file, "## pull_request #42 Some Feature").unwrap();
+        writeln!(file, "<!-- node_id: N_pr_abc123 -->").unwrap();
+        writeln!(file, "- State: open").unwrap();
+        writeln!(file, "- Updated: 2026-05-31T10:00:00Z").unwrap();
+        writeln!(file, "- URL: https://github.com/test/repo/pull/42").unwrap();
         writeln!(file).unwrap();
 
-        // Second write should dedup
-        let existing = read_existing_node_ids(&log_path);
-        assert!(existing.contains("node-1"));
+        // Write same event again
+        let mut file2 = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(file2, "## pull_request #42 Some Feature").unwrap();
+        writeln!(file2, "<!-- node_id: N_pr_abc123 -->").unwrap();
+        writeln!(file2, "- State: open").unwrap();
+        writeln!(file2, "- Updated: 2026-05-31T10:00:00Z").unwrap();
+        writeln!(file2, "- URL: https://github.com/test/repo/pull/42").unwrap();
+        writeln!(file2).unwrap();
 
+        // The dedup function should find the existing node_id
+        let existing = read_existing_node_ids(&log_path);
+        assert!(existing.contains("N_pr_abc123"), "node_id should be extracted from metadata comment");
+
+        // Verify a second write would be deduplicated
+        let events = vec![NormalizedEvent {
+            node_id: "N_pr_abc123".to_string(),
+            event_type: "pull_request".to_string(),
+            number: 42,
+            title: "Some Feature".to_string(),
+            state: "open".to_string(),
+            labels: vec![],
+            updated_at: "2026-05-31T10:00:00Z".to_string(),
+            html_url: "https://github.com/test/repo/pull/42".to_string(),
+        }];
         let new_events: Vec<&NormalizedEvent> = events
             .iter()
             .filter(|e| !existing.contains(&e.node_id))
             .collect();
-        assert!(new_events.is_empty());
+        assert!(new_events.is_empty(), "existing node_id should cause dedup");
+    }
+
+    #[test]
+    fn test_new_node_ids_pass_dedup() {
+        let dir = TempDir::new().unwrap();
+        let source_dir = dir.path().join("test-source");
+        let logs_dir = source_dir.join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let log_path = logs_dir.join("2026-05-31.md");
+
+        // Write one entry
+        let mut file = fs::File::create(&log_path).unwrap();
+        writeln!(file, "## issue #1 First Bug").unwrap();
+        writeln!(file, "<!-- node_id: N_issue_1 -->").unwrap();
+        writeln!(file, "- State: open").unwrap();
+        writeln!(file).unwrap();
+
+        let existing = read_existing_node_ids(&log_path);
+        assert!(existing.contains("N_issue_1"));
+
+        // New event with different node_id should NOT be filtered out
+        let events = vec![NormalizedEvent {
+            node_id: "N_issue_2".to_string(),
+            event_type: "issue".to_string(),
+            number: 2,
+            title: "Second Bug".to_string(),
+            state: "open".to_string(),
+            labels: vec![],
+            updated_at: "2026-05-31T11:00:00Z".to_string(),
+            html_url: "https://github.com/test/repo/issues/2".to_string(),
+        }];
+        let new_events: Vec<&NormalizedEvent> = events
+            .iter()
+            .filter(|e| !existing.contains(&e.node_id))
+            .collect();
+        assert_eq!(new_events.len(), 1);
+        assert_eq!(new_events[0].node_id, "N_issue_2");
     }
 }

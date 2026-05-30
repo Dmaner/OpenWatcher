@@ -1,8 +1,9 @@
-use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 
-pub fn resolve_timezone(tz_name: &str) -> Result<Tz> {
+use crate::models::WatcherError;
+
+pub fn resolve_timezone(tz_name: &str) -> Result<Tz, WatcherError> {
     let lower = tz_name.to_lowercase();
     let iana_name = match lower.as_str() {
         "beijing" | "china" | "cst" => "Asia/Shanghai",
@@ -13,19 +14,19 @@ pub fn resolve_timezone(tz_name: &str) -> Result<Tz> {
     };
     iana_name
         .parse::<Tz>()
-        .map_err(|_| anyhow::anyhow!("Unknown timezone: {}. Use IANA timezone names (e.g., 'UTC', 'US/Eastern', 'Asia/Shanghai')", tz_name))
+        .map_err(|_| WatcherError::Usage(format!("Unknown timezone: {}. Use IANA timezone names (e.g., 'UTC', 'US/Eastern', 'Asia/Shanghai')", tz_name)))
 }
 
-pub fn bootstrap_window(tz: Tz, run_started_at: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+pub fn bootstrap_window(tz: Tz, run_started_at: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>), WatcherError> {
     let local_now = run_started_at.with_timezone(&tz);
     let today_start = local_now
         .date_naive()
         .and_hms_opt(0, 0, 0)
-        .ok_or_else(|| anyhow::anyhow!("Failed to compute today start"))?;
+        .ok_or_else(|| WatcherError::Usage("Failed to compute today start".to_string()))?;
     let today_start_local = today_start
         .and_local_timezone(tz)
         .single()
-        .ok_or_else(|| anyhow::anyhow!("Ambiguous local time for today start"))?;
+        .ok_or_else(|| WatcherError::Usage("Ambiguous local time for today start".to_string()))?;
     let start_utc = today_start_local.with_timezone(&Utc);
     Ok((start_utc, run_started_at))
 }
@@ -33,37 +34,63 @@ pub fn bootstrap_window(tz: Tz, run_started_at: DateTime<Utc>) -> Result<(DateTi
 pub fn incremental_window(
     last_successful_run_at: DateTime<Utc>,
     run_started_at: DateTime<Utc>,
-) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+) -> Result<(DateTime<Utc>, DateTime<Utc>), WatcherError> {
+    if last_successful_run_at >= run_started_at {
+        return Err(WatcherError::Usage(
+            "No new updates since last successful run. Use --since to backfill an earlier period.".to_string(),
+        ));
+    }
     Ok((last_successful_run_at, run_started_at))
 }
 
-pub fn backfill_window(
+pub fn backfill_days(
     since_date: NaiveDate,
     tz: Tz,
-) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
-    let since_local = since_date
+) -> Result<Vec<NaiveDate>, WatcherError> {
+    let today = Utc::now().with_timezone(&tz).date_naive();
+    if since_date >= today {
+        return Err(WatcherError::Usage(
+            "The --since date must be before today. Future dates are not supported.".to_string(),
+        ));
+    }
+    let mut days = Vec::new();
+    let mut current = since_date;
+    while current < today {
+        days.push(current);
+        current = current.succ_opt().ok_or_else(|| WatcherError::Usage("Date overflow".to_string()))?;
+    }
+    Ok(days)
+}
+
+pub fn day_window(date: NaiveDate, tz: Tz) -> Result<(DateTime<Utc>, DateTime<Utc>), WatcherError> {
+    let start_local = date
         .and_hms_opt(0, 0, 0)
-        .ok_or_else(|| anyhow::anyhow!("Failed to compute since datetime"))?;
-    let since_local_dt = since_local
+        .ok_or_else(|| WatcherError::Usage("Failed to compute day start".to_string()))?;
+    let start_local_dt = start_local
         .and_local_timezone(tz)
         .single()
-        .ok_or_else(|| anyhow::anyhow!("Ambiguous local time for since date"))?;
-    let start_utc = since_local_dt.with_timezone(&Utc);
-    let end_utc = Utc::now();
+        .ok_or_else(|| WatcherError::Usage("Ambiguous local time for date".to_string()))?;
+    let start_utc = start_local_dt.with_timezone(&Utc);
+    let end_local = date
+        .succ_opt()
+        .ok_or_else(|| WatcherError::Usage("Date overflow".to_string()))?
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| WatcherError::Usage("Failed to compute next day".to_string()))?;
+    let end_local_dt = end_local
+        .and_local_timezone(tz)
+        .single()
+        .ok_or_else(|| WatcherError::Usage("Ambiguous local time for next day".to_string()))?;
+    let end_utc = end_local_dt.with_timezone(&Utc);
     Ok((start_utc, end_utc))
 }
 
-pub fn parse_date(date_str: &str) -> Result<NaiveDate> {
+pub fn parse_date(date_str: &str) -> Result<NaiveDate, WatcherError> {
     NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
-        .map_err(|_| anyhow::anyhow!("Invalid date format: '{}'. Use YYYY-MM-DD.", date_str))
+        .map_err(|_| WatcherError::Usage(format!("Invalid date format: '{}'. Use YYYY-MM-DD.", date_str)))
 }
 
 pub fn format_iso8601(dt: DateTime<Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-}
-
-pub fn today_date_str(tz: Tz) -> String {
-    Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string()
 }
 
 pub fn date_str_for(dt: DateTime<Utc>, tz: Tz) -> String {
@@ -79,13 +106,13 @@ mod tests {
         let run_time = Utc::now();
         let window = bootstrap_window(Tz::UTC, run_time).unwrap();
         assert!(window.0 <= window.1);
-        // Start should be today 00:00 UTC
         let today_start = Utc::now()
             .date_naive()
             .and_hms_opt(0, 0, 0)
             .unwrap()
             .and_utc();
         assert_eq!(window.0, today_start);
+        assert_eq!(window.1, run_time);
     }
 
     #[test]
@@ -113,5 +140,24 @@ mod tests {
     #[test]
     fn test_resolve_timezone_unknown() {
         assert!(resolve_timezone("Mars/Olympus").is_err());
+    }
+
+    #[test]
+    fn test_backfill_days_rejects_future() {
+        let future = NaiveDate::from_ymd_opt(2099, 1, 1).unwrap();
+        assert!(backfill_days(future, Tz::UTC).is_err());
+    }
+
+    #[test]
+    fn test_incremental_window_rejects_since_at_or_after_cursor() {
+        let cursor = DateTime::parse_from_rfc3339("2026-05-31T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let same = cursor;
+        assert!(incremental_window(cursor, same).is_err());
+        let after = DateTime::parse_from_rfc3339("2026-05-31T11:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(incremental_window(cursor, after).is_ok());
     }
 }

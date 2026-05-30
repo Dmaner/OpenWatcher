@@ -1,25 +1,24 @@
-use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
 
 use crate::config::{read_source_config, write_source_config};
 use crate::github;
-use crate::models::SourceConfig;
+use crate::models::{SourceConfig, WatcherError};
 
 pub fn generate_source_id(owner: &str, repo: &str) -> String {
     slug::slugify(format!("{}-{}", owner, repo))
 }
 
-pub fn add_source(project_path: &Path, github_url: &str) -> Result<()> {
+pub fn add_source(project_path: &Path, github_url: &str) -> Result<(), WatcherError> {
     let (owner, repo) = github::extract_owner_repo(github_url)?;
     let source_id = generate_source_id(&owner, &repo);
     let source_dir = project_path.join("sources").join(&source_id);
 
     if source_dir.exists() {
-        return Err(anyhow::anyhow!(
-            "Source '{}' already exists. Remove it first if you want to re-add.",
-            source_id
-        ));
+        return Err(WatcherError::Usage(format!(
+            "Source '{}' already exists. Remove it first with 'watcher source remove {} --yes' if you want to re-add.",
+            source_id, source_id
+        )));
     }
 
     let config = SourceConfig {
@@ -35,7 +34,7 @@ pub fn add_source(project_path: &Path, github_url: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn list_sources(project_path: &Path) -> Result<()> {
+pub fn list_sources(project_path: &Path) -> Result<(), WatcherError> {
     let sources_dir = project_path.join("sources");
     if !sources_dir.exists() {
         println!("No sources configured.");
@@ -43,12 +42,12 @@ pub fn list_sources(project_path: &Path) -> Result<()> {
     }
 
     let entries = fs::read_dir(&sources_dir)
-        .with_context(|| format!("Failed to read sources directory: {}", sources_dir.display()))?;
+        .map_err(|e| WatcherError::Config(format!("Failed to read sources directory: {}", e)))?;
 
     println!("Sources:");
     for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
+        let entry = entry.map_err(|e| WatcherError::Config(format!("Failed to read dir entry: {}", e)))?;
+        if entry.file_type().map_err(|e| WatcherError::Config(format!("Failed to get file type: {}", e)))?.is_dir() {
             let source_id = entry.file_name().to_string_lossy().to_string();
             match read_source_config(&entry.path()) {
                 Ok(config) => {
@@ -65,11 +64,11 @@ pub fn list_sources(project_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn remove_source(project_path: &Path, source_id: &str, confirm: bool) -> Result<()> {
+pub fn remove_source(project_path: &Path, source_id: &str, confirm: bool) -> Result<(), WatcherError> {
     let source_dir = project_path.join("sources").join(source_id);
 
     if !source_dir.exists() {
-        return Err(anyhow::anyhow!("Source '{}' not found.", source_id));
+        return Err(WatcherError::Usage(format!("Source '{}' not found.", source_id)));
     }
 
     if !confirm {
@@ -78,7 +77,7 @@ pub fn remove_source(project_path: &Path, source_id: &str, confirm: bool) -> Res
     }
 
     fs::remove_dir_all(&source_dir)
-        .with_context(|| format!("Failed to remove source: {}", source_dir.display()))?;
+        .map_err(|e| WatcherError::Config(format!("Failed to remove source directory: {}", e)))?;
     println!("Removed source: {}", source_id);
     Ok(())
 }

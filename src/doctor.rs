@@ -1,36 +1,35 @@
-use anyhow::Result;
 use std::fs;
 use std::path::Path;
 
-use crate::config::{global_config_dir, global_config_path, read_global_config, read_project_config};
+use crate::config::{global_config_path, read_global_config, read_project_config};
 use crate::github::GitHubClient;
-use crate::models::ExitCode;
+use crate::models::{ExitCode, WatcherError};
 
-pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode> {
+pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, WatcherError> {
     let mut issues = Vec::new();
     let mut warnings = Vec::new();
 
-    // Check global config
     let config_path = global_config_path();
     match read_global_config() {
         Ok(config) => {
             println!("[OK] Global config: {}", config_path.display());
 
-            match &config.github_token {
-                Some(_) => println!("  GitHub token: [set]"),
-                None => {
-                    let has_env = std::env::var("WATCHER_GITHUB_TOKEN").is_ok();
-                    if has_env {
-                        println!("  GitHub token: [set via WATCHER_GITHUB_TOKEN env var]");
-                    } else {
-                        issues.push("GitHub token not configured. Run 'watcher config set github-token <token>' or set WATCHER_GITHUB_TOKEN env var.".to_string());
-                    }
-                }
+            let has_env_token = std::env::var("WATCHER_GITHUB_TOKEN").is_ok();
+            let has_file_token = config.github_token.is_some();
+
+            if has_env_token {
+                println!("  GitHub token: [set via WATCHER_GITHUB_TOKEN env var]");
+            } else if has_file_token {
+                println!("  GitHub token: [set]");
+            } else {
+                issues.push("GitHub token not configured. Run 'watcher config set github-token <token>' or set WATCHER_GITHUB_TOKEN env var.".to_string());
             }
 
             match &config.llm {
                 Some(llm) => {
-                    println!("  LLM: configured (provider: {}, model: {})", llm.provider, llm.model);
+                    let has_env_key = std::env::var("WATCHER_LLM_API_KEY").is_ok();
+                    let key_status = if has_env_key { "[set via env]" } else { "[set]" };
+                    println!("  LLM: configured (provider: {}, model: {}, api_key: {})", llm.provider, llm.model, key_status);
                 }
                 None => {
                     warnings.push("LLM not configured (reports disabled). Run 'watcher config set llm ...' to enable.".to_string());
@@ -46,16 +45,6 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode> {
         }
     }
 
-    // Check global config dir writability
-    let global_dir = global_config_dir();
-    if !global_dir.exists() {
-        match fs::create_dir_all(&global_dir) {
-            Ok(_) => println!("[OK] Config directory created: {}", global_dir.display()),
-            Err(_) => issues.push(format!("Cannot create config directory: {}", global_dir.display())),
-        }
-    }
-
-    // Check project config
     if let Some(proj_path) = project_path {
         let watcher_toml = proj_path.join("watcher.toml");
         match read_project_config(proj_path) {
@@ -64,14 +53,20 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode> {
                 println!("  Name: {}", config.name);
                 println!("  Timezone: {}", config.timezone);
 
-                // Check sources
                 let sources_dir = proj_path.join("sources");
                 if sources_dir.exists() {
-                    if let Some(token) = get_effective_token() {
+                    let has_token = std::env::var("WATCHER_GITHUB_TOKEN").is_ok()
+                        || read_global_config().map(|c| c.github_token.is_some()).unwrap_or(false);
+
+                    if has_token {
+                        let token = std::env::var("WATCHER_GITHUB_TOKEN")
+                            .ok()
+                            .or_else(|| read_global_config().ok().and_then(|c| c.github_token))
+                            .unwrap_or_default();
                         let client = GitHubClient::new(token)?;
-                        for entry in fs::read_dir(&sources_dir)? {
-                            let entry = entry?;
-                            if entry.file_type()?.is_dir() {
+                        for entry in fs::read_dir(&sources_dir).map_err(|e| WatcherError::Config(format!("Failed to read sources dir: {}", e)))? {
+                            let entry = entry.map_err(|e| WatcherError::Config(format!("Failed to read dir entry: {}", e)))?;
+                            if entry.file_type().map_err(|e| WatcherError::Config(format!("Failed to get file type: {}", e)))?.is_dir() {
                                 let source_id = entry.file_name().to_string_lossy().to_string();
                                 match crate::config::read_source_config(&entry.path()) {
                                     Ok(source_config) => {
@@ -104,7 +99,13 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode> {
                     println!("  Sources: none configured");
                 }
 
-                // Check reports dir writability
+                // Check sources/ writability
+                match fs::create_dir_all(&sources_dir) {
+                    Ok(_) => println!("[OK] Sources directory writable: {}", sources_dir.display()),
+                    Err(_) => issues.push(format!("Sources directory not writable: {}", sources_dir.display())),
+                }
+
+                // Check reports/ writability
                 let reports_dir = proj_path.join("reports");
                 match fs::create_dir_all(&reports_dir) {
                     Ok(_) => println!("[OK] Reports directory writable: {}", reports_dir.display()),
@@ -117,12 +118,10 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode> {
         }
     }
 
-    // Print warnings
     for w in &warnings {
         println!("[WARN] {}", w);
     }
 
-    // Determine exit code
     if !issues.is_empty() {
         for issue in &issues {
             println!("[FAIL] {}", issue);
@@ -136,12 +135,4 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode> {
         }
         Ok(ExitCode::Success)
     }
-}
-
-fn get_effective_token() -> Option<String> {
-    std::env::var("WATCHER_GITHUB_TOKEN").ok().or_else(|| {
-        read_global_config()
-            .ok()
-            .and_then(|c| c.github_token)
-    })
 }

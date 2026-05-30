@@ -168,3 +168,29 @@ impl From<ExitCode> for i32 {
         code as i32
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+pub enum WatcherError {
+    #[error("Usage: {0}")]
+    Usage(String),
+    #[error("Config: {0}")]
+    Config(String),
+    #[error("Auth: {0}")]
+    Auth(String),
+    #[error("Network: {0}")]
+    Network(String),
+    #[error("Partial success: {0}")]
+    PartialSuccess(String),
+}
+
+impl WatcherError {
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            WatcherError::Usage(_) => ExitCode::UsageError,
+            WatcherError::Config(_) => ExitCode::ConfigError,
+            WatcherError::Auth(_) => ExitCode::AuthError,
+            WatcherError::Network(_) => ExitCode::NetworkError,
+            WatcherError::PartialSuccess(_) => ExitCode::PartialSuccess,
+        }
+    }
+}
