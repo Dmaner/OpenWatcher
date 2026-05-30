@@ -8,6 +8,8 @@ pub fn advance_cursor(source_dir: &Path, run_id: &str, window_end: DateTime<Utc>
     let state = SourceState {
         last_successful_run_at: window_end.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         last_run_id: run_id.to_string(),
+        issues_etag: None,
+        pulls_etag: None,
     };
     write_source_state(source_dir, &state)
 }

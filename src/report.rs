@@ -25,7 +25,63 @@ pub fn build_system_prompt(topics: &[String]) -> String {
 }
 
 pub fn build_user_content(events: &[NormalizedEvent]) -> String {
-    let mut content = String::from("# Today's Activity\n\n");
+    let mut content = String::new();
+
+    content.push_str("## project_updates\n\n");
+    let updates: Vec<&NormalizedEvent> = events.iter().collect();
+    if updates.is_empty() {
+        content.push_str("No activity detected.\n");
+    } else {
+        for event in &updates {
+            content.push_str(&format!(
+                "- **{} #{}**: {} (state: {}, labels: [{}], updated: {})\n",
+                event.event_type,
+                event.number,
+                event.title,
+                event.state,
+                event.labels.join(", "),
+                event.updated_at,
+            ));
+        }
+    }
+
+    content.push_str("\n## architecture_changes\n\n");
+    let arch_items: Vec<&NormalizedEvent> = events
+        .iter()
+        .filter(|e| e.labels.iter().any(|l| l.contains("arch") || l.contains("refactor") || l.contains("breaking")))
+        .collect();
+    if arch_items.is_empty() {
+        content.push_str("No architecture-related changes detected.\n");
+    } else {
+        for event in &arch_items {
+            content.push_str(&format!(
+                "- **{} #{}**: {} (state: {})\n",
+                event.event_type, event.number, event.title, event.state
+            ));
+        }
+    }
+
+    content.push_str("\n## community_signals\n\n");
+    let signal_items: Vec<&NormalizedEvent> = events
+        .iter()
+        .filter(|e| e.labels.iter().any(|l| l.contains("discussion") || l.contains("question") || l.contains("feature")))
+        .collect();
+    if signal_items.is_empty() {
+        content.push_str("No community signal items detected.\n");
+    } else {
+        for event in &signal_items {
+            content.push_str(&format!(
+                "- **{} #{}**: {} (state: {}, labels: [{}])\n",
+                event.event_type, event.number, event.title, event.state, event.labels.join(", ")
+            ));
+        }
+    }
+
+    content
+}
+
+pub fn build_user_content_simple(events: &[NormalizedEvent]) -> String {
+    let mut content = String::new();
     for event in events {
         content.push_str(&format!(
             "- **{} #{}**: {} (state: {}, labels: [{}], updated: {})\n",
@@ -36,9 +92,6 @@ pub fn build_user_content(events: &[NormalizedEvent]) -> String {
             event.labels.join(", "),
             event.updated_at,
         ));
-    }
-    if events.is_empty() {
-        content.push_str("No activity detected.\n");
     }
     content
 }
@@ -76,11 +129,6 @@ pub async fn write_backfill_report(
 
     let section = format!("\n## Backfill (run {})\n\n{}\n", run_id, summary);
     write_report(project_path, date_str, &section, true)
-}
-
-pub fn write_no_llm_report(project_path: &Path, date_str: &str) -> Result<(), WatcherError> {
-    let content = format!("# Daily Report - {}\n\nNo report generated (LLM not configured).\n", date_str);
-    write_report(project_path, date_str, &content, false)
 }
 
 fn write_report(project_path: &Path, date_str: &str, content: &str, append: bool) -> Result<(), WatcherError> {

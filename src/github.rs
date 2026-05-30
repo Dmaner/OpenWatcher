@@ -182,23 +182,34 @@ fn parse_next_link(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-pub fn extract_owner_repo(url: &str) -> Result<(String, String), WatcherError> {
-    let cleaned = url
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .to_string();
+pub fn extract_owner_repo(input: &str) -> Result<(String, String), WatcherError> {
+    let parsed = url::Url::parse(input)
+        .map_err(|_| WatcherError::Usage(format!("Not a valid URL: {}", input)))?;
 
-    let host_end = cleaned
-        .find("github.com/")
-        .ok_or_else(|| WatcherError::Usage(format!("Not a valid GitHub URL: {}", url)))?;
-    let path = &cleaned[host_end + "github.com/".len()..];
-    let path = path.trim_end_matches('/');
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err(WatcherError::Usage("Only https:// GitHub URLs are supported.".to_string()));
+    }
+    if parsed.host_str() != Some("github.com") {
+        return Err(WatcherError::Usage(format!(
+            "Not a GitHub URL: {}. Only github.com repositories are supported.",
+            input
+        )));
+    }
+    if parsed.username() != "" || parsed.password().is_some() {
+        return Err(WatcherError::Usage("GitHub URLs must not contain credentials.".to_string()));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(WatcherError::Usage("GitHub URLs must not contain query strings or fragments.".to_string()));
+    }
 
+    let raw_path = parsed.path().trim_end_matches('/');
+    let path = raw_path.trim_end_matches(".git").trim_end_matches('/');
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
     if parts.len() != 2 {
         return Err(WatcherError::Usage(format!(
             "Not a valid GitHub repository URL: {}. Expected format: https://github.com/owner/repo",
-            url
+            input
         )));
     }
     if parts[0].is_empty() || parts[1].is_empty() {

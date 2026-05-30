@@ -67,6 +67,10 @@ pub struct SourceConfig {
 pub struct SourceState {
     pub last_successful_run_at: String,
     pub last_run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issues_etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pulls_etag: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

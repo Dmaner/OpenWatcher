@@ -12,9 +12,11 @@ pub struct Collector {
     client: GitHubClient,
 }
 
+#[derive(Debug)]
 pub struct CollectionResult {
     pub events: Vec<NormalizedEvent>,
-    pub etag: Option<String>,
+    pub issues_etag: Option<String>,
+    pub pulls_etag: Option<String>,
     pub raw_issues: Vec<GitHubIssue>,
     pub raw_prs: Vec<GitHubPullRequest>,
 }
@@ -30,36 +32,44 @@ impl Collector {
         repo: &str,
         window_start: DateTime<Utc>,
         window_end: DateTime<Utc>,
-        etag: Option<&str>,
+        issues_etag: Option<&str>,
+        pulls_etag: Option<&str>,
     ) -> Result<CollectionResult, WatcherError> {
         let since = window_start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-        let (issues, issues_etag) = self.client.fetch_issues(owner, repo, &since, etag).await?;
-        let (prs, prs_etag) = self.client.fetch_pull_requests(owner, repo, etag).await?;
+        let (issues, new_issues_etag) = self.client.fetch_issues(owner, repo, &since, issues_etag).await?;
+        let (prs, new_pulls_etag) = self.client.fetch_pull_requests(owner, repo, pulls_etag).await?;
 
-        let issue_events: Vec<NormalizedEvent> = issues
-            .iter()
+        let filtered_issues: Vec<GitHubIssue> = issues
+            .into_iter()
             .filter(|i| i.pull_request.is_none())
             .filter(|i| in_window(&i.updated_at, window_start, window_end))
+            .collect();
+
+        let filtered_prs: Vec<GitHubPullRequest> = prs
+            .into_iter()
+            .filter(|pr| in_window(&pr.updated_at, window_start, window_end))
+            .collect();
+
+        let issue_events: Vec<NormalizedEvent> = filtered_issues
+            .iter()
             .map(NormalizedEvent::from_issue)
             .collect();
 
-        let pr_events: Vec<NormalizedEvent> = prs
+        let pr_events: Vec<NormalizedEvent> = filtered_prs
             .iter()
-            .filter(|pr| in_window(&pr.updated_at, window_start, window_end))
             .map(NormalizedEvent::from_pr)
             .collect();
 
         let mut events = issue_events;
         events.extend(pr_events);
 
-        let etag = issues_etag.or(prs_etag);
-
         Ok(CollectionResult {
             events,
-            etag,
-            raw_issues: issues,
-            raw_prs: prs,
+            issues_etag: new_issues_etag,
+            pulls_etag: new_pulls_etag,
+            raw_issues: filtered_issues,
+            raw_prs: filtered_prs,
         })
     }
 

@@ -109,6 +109,46 @@ mod tests {
     }
 
     #[test]
+    fn test_source_rejects_hostile_host_with_github_in_path() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("source")
+            .arg("add")
+            .arg("https://evil.test/path/github.com/owner/repo")
+            .assert()
+            .failure();
+    }
+
+    #[test]
+    fn test_source_rejects_query_and_fragment() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj2");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("source")
+            .arg("add")
+            .arg("https://github.com/owner/repo?tab=issues")
+            .assert()
+            .failure();
+    }
+
+    #[test]
     fn test_source_rejects_extra_path_segments() {
         let dir = TempDir::new().unwrap();
         let project_path = dir.path().join("testproj");
@@ -130,10 +170,16 @@ mod tests {
 
     #[test]
     fn test_init_accepts_absolute_path() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("escape-test");
+
         let mut cmd = Command::cargo_bin("watcher").unwrap();
         cmd.arg("init")
-            .arg("/tmp/escape-test")
+            .arg(project_path.display().to_string())
             .assert()
             .success();
+
+        assert!(project_path.exists());
+        assert!(project_path.join("watcher.toml").exists());
     }
 }

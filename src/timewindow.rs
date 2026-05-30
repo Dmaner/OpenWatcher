@@ -46,17 +46,19 @@ pub fn incremental_window(
 pub fn backfill_days(
     since_date: NaiveDate,
     tz: Tz,
-) -> Result<Vec<NaiveDate>, WatcherError> {
-    let today = Utc::now().with_timezone(&tz).date_naive();
-    if since_date >= today {
+    run_started_at: DateTime<Utc>,
+) -> Result<Vec<(NaiveDate, bool)>, WatcherError> {
+    let today = run_started_at.with_timezone(&tz).date_naive();
+    if since_date > today {
         return Err(WatcherError::Usage(
-            "The --since date must be before today. Future dates are not supported.".to_string(),
+            "The --since date must not be in the future. Use YYYY-MM-DD format.".to_string(),
         ));
     }
     let mut days = Vec::new();
     let mut current = since_date;
-    while current < today {
-        days.push(current);
+    while current <= today {
+        let is_today = current == today;
+        days.push((current, is_today));
         current = current.succ_opt().ok_or_else(|| WatcherError::Usage("Date overflow".to_string()))?;
     }
     Ok(days)
@@ -82,6 +84,22 @@ pub fn day_window(date: NaiveDate, tz: Tz) -> Result<(DateTime<Utc>, DateTime<Ut
         .ok_or_else(|| WatcherError::Usage("Ambiguous local time for next day".to_string()))?;
     let end_utc = end_local_dt.with_timezone(&Utc);
     Ok((start_utc, end_utc))
+}
+
+pub fn today_partial_window(
+    tz: Tz,
+    run_started_at: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), WatcherError> {
+    let today = run_started_at.with_timezone(&tz).date_naive();
+    let today_start = today
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| WatcherError::Usage("Failed to compute today start".to_string()))?;
+    let today_start_dt = today_start
+        .and_local_timezone(tz)
+        .single()
+        .ok_or_else(|| WatcherError::Usage("Ambiguous local time for today start".to_string()))?;
+    let start_utc = today_start_dt.with_timezone(&Utc);
+    Ok((start_utc, run_started_at))
 }
 
 pub fn parse_date(date_str: &str) -> Result<NaiveDate, WatcherError> {
@@ -145,7 +163,8 @@ mod tests {
     #[test]
     fn test_backfill_days_rejects_future() {
         let future = NaiveDate::from_ymd_opt(2099, 1, 1).unwrap();
-        assert!(backfill_days(future, Tz::UTC).is_err());
+        let now = Utc::now();
+        assert!(backfill_days(future, Tz::UTC, now).is_err());
     }
 
     #[test]
