@@ -6,7 +6,7 @@ use std::process;
 
 use watcher::cli::{Cli, Command, ConfigAction, ConfigTarget, SourceAction};
 use watcher::collector::Collector;
-use watcher::config::{read_global_config, read_project_config, read_source_config, read_source_state, redact_secret, update_global_config, write_project_config, write_source_state};
+use watcher::config::{read_global_config, read_project_config, read_source_config, read_source_state, redact_secret, update_global_config, write_project_config};
 use watcher::cursor::{advance_cursor, evaluate_cursor, CursorAction};
 use watcher::github::GitHubClient;
 use watcher::lock::LockFile;
@@ -319,7 +319,7 @@ async fn run_normal(
     let mut overall_collection_success = true;
     let mut auth_error_occurred = false;
     let mut all_events: Vec<watcher::models::NormalizedEvent> = Vec::new();
-    let mut source_results: Vec<(std::path::PathBuf, bool)> = Vec::new();
+    let mut source_results: Vec<(std::path::PathBuf, bool, Option<String>, Option<String>)> = Vec::new();
     let date_str = watcher::timewindow::date_str_for(run_started_at, tz);
 
     for entry in fs::read_dir(sources_dir).map_err(|e| WatcherError::Config(format!("Failed to read sources dir: {}", e)))? {
@@ -365,25 +365,18 @@ async fn run_normal(
                 collector.save_delta_log(&source_dir, &date_str, &result.events)?;
                 all_events.extend(result.events);
 
-                // Persist new ETags in state
-                if let Ok(Some(mut state)) = read_source_state(&source_dir) {
-                    state.issues_etag = result.issues_etag;
-                    state.pulls_etag = result.pulls_etag;
-                    write_source_state(&source_dir, &state)?;
-                }
-
-                source_results.push((source_dir.clone(), true));
+                source_results.push((source_dir.clone(), true, result.issues_etag, result.pulls_etag));
             }
             Err(WatcherError::Auth(_)) => {
                 eprintln!("Auth error for {}: check your GitHub token.", source_config.name);
                 auth_error_occurred = true;
                 overall_collection_success = false;
-                source_results.push((source_dir.clone(), false));
+                source_results.push((source_dir.clone(), false, None, None));
             }
             Err(e) => {
                 eprintln!("Failed to collect for {}: {}", source_config.name, e);
                 overall_collection_success = false;
-                source_results.push((source_dir.clone(), false));
+                source_results.push((source_dir.clone(), false, None, None));
             }
         }
     }
@@ -407,13 +400,13 @@ async fn run_normal(
     }
 
     // Cursor advancement per source
-    for (source_dir, source_success) in &source_results {
+    for (source_dir, source_success, issues_etag, pulls_etag) in &source_results {
         if !source_success {
             continue;
         }
         let action = evaluate_cursor(*source_success, llm_configured, report_success);
         if matches!(action, CursorAction::Advance) {
-            advance_cursor(source_dir, run_id, run_started_at)?;
+            advance_cursor(source_dir, run_id, run_started_at, issues_etag.clone(), pulls_etag.clone())?;
         }
     }
 
@@ -452,6 +445,8 @@ async fn run_backfill(
 
     let mut total_items = 0usize;
     let mut report_failed = false;
+    let mut auth_err = false;
+    let mut network_err = false;
 
     for (day, is_today) in &days {
         let date_str = day.format("%Y-%m-%d").to_string();
@@ -482,8 +477,13 @@ async fn run_backfill(
                     collector.save_delta_log(&source_dir, &date_str, &result.events)?;
                     day_events.extend(result.events);
                 }
+                Err(WatcherError::Auth(e)) => {
+                    eprintln!("Backfill auth error for {} on {}: {}", source_config.name, date_str, e);
+                    auth_err = true;
+                }
                 Err(e) => {
-                    eprintln!("Backfill warning for {} on {}: {}", source_config.name, date_str, e);
+                    eprintln!("Backfill error for {} on {}: {}", source_config.name, date_str, e);
+                    network_err = true;
                 }
             }
         }
@@ -505,7 +505,11 @@ async fn run_backfill(
 
     println!("Backfill complete. {} items collected across {} day(s).", total_items, days.len());
 
-    if report_failed {
+    if auth_err {
+        Ok(ExitCode::AuthError)
+    } else if network_err {
+        Ok(ExitCode::NetworkError)
+    } else if report_failed {
         Ok(ExitCode::PartialSuccess)
     } else {
         Ok(ExitCode::Success)

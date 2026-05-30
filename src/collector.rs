@@ -84,6 +84,8 @@ impl Collector {
         fs::create_dir_all(&raw_dir)
             .map_err(|e| WatcherError::Config(format!("Failed to create raw directory: {}", e)))?;
         let path = raw_dir.join(format!("{}.json", date_str));
+
+        let mut seen_ids = read_existing_raw_node_ids(&path);
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -91,12 +93,18 @@ impl Collector {
             .map_err(|e| WatcherError::Config(format!("Failed to open raw file: {}", e)))?;
 
         for issue in issues {
+            if !seen_ids.insert(issue.node_id.clone()) {
+                continue;
+            }
             let line = serde_json::to_string(issue)
                 .map_err(|e| WatcherError::Config(format!("Failed to serialize issue: {}", e)))?;
             writeln!(file, "{}", line)
                 .map_err(|e| WatcherError::Config(format!("Failed to write raw data: {}", e)))?;
         }
         for pr in prs {
+            if !seen_ids.insert(pr.node_id.clone()) {
+                continue;
+            }
             let line = serde_json::to_string(pr)
                 .map_err(|e| WatcherError::Config(format!("Failed to serialize PR: {}", e)))?;
             writeln!(file, "{}", line)
@@ -116,10 +124,10 @@ impl Collector {
             .map_err(|e| WatcherError::Config(format!("Failed to create logs directory: {}", e)))?;
         let path = logs_dir.join(format!("{}.md", date_str));
 
-        let existing_ids = read_existing_node_ids(&path);
+        let mut seen_ids = read_existing_node_ids(&path);
         let new_events: Vec<&NormalizedEvent> = events
             .iter()
-            .filter(|e| !existing_ids.contains(&e.node_id))
+            .filter(|e| seen_ids.insert(e.node_id.clone()))
             .collect();
 
         if new_events.is_empty() {
@@ -186,6 +194,28 @@ fn read_existing_node_ids(path: &Path) -> HashSet<String> {
         if let Some(rest) = trimmed.strip_prefix("<!-- node_id: ") {
             if let Some(end) = rest.find(" -->") {
                 ids.insert(rest[..end].to_string());
+            }
+        }
+    }
+    ids
+}
+
+fn read_existing_raw_node_ids(path: &Path) -> HashSet<String> {
+    if !path.exists() {
+        return HashSet::new();
+    }
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(_) => return HashSet::new(),
+    };
+    let mut ids = HashSet::new();
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(node_id) = val.get("node_id").and_then(|v| v.as_str()) {
+                ids.insert(node_id.to_string());
             }
         }
     }
@@ -281,5 +311,52 @@ mod tests {
             .collect();
         assert_eq!(new_events.len(), 1);
         assert_eq!(new_events[0].node_id, "N_issue_2");
+    }
+
+    #[test]
+    fn test_in_batch_dedup() {
+        // When the same node_id appears twice in a single batch, only one should pass
+        let events = vec![
+            NormalizedEvent {
+                node_id: "N_dup".to_string(),
+                event_type: "issue".to_string(),
+                number: 1,
+                title: "First".to_string(),
+                state: "open".to_string(),
+                labels: vec![],
+                updated_at: "2026-05-31T10:00:00Z".to_string(),
+                html_url: "https://github.com/test/repo/issues/1".to_string(),
+            },
+            NormalizedEvent {
+                node_id: "N_dup".to_string(),
+                event_type: "issue".to_string(),
+                number: 1,
+                title: "First (dup)".to_string(),
+                state: "open".to_string(),
+                labels: vec![],
+                updated_at: "2026-05-31T10:00:00Z".to_string(),
+                html_url: "https://github.com/test/repo/issues/1".to_string(),
+            },
+            NormalizedEvent {
+                node_id: "N_unique".to_string(),
+                event_type: "issue".to_string(),
+                number: 2,
+                title: "Second".to_string(),
+                state: "open".to_string(),
+                labels: vec![],
+                updated_at: "2026-05-31T11:00:00Z".to_string(),
+                html_url: "https://github.com/test/repo/issues/2".to_string(),
+            },
+        ];
+
+        let mut seen = HashSet::new();
+        let deduped: Vec<&NormalizedEvent> = events
+            .iter()
+            .filter(|e| seen.insert(e.node_id.clone()))
+            .collect();
+
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].title, "First");
+        assert_eq!(deduped[1].title, "Second");
     }
 }
