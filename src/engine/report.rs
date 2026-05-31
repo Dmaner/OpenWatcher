@@ -6,7 +6,32 @@ use crate::config::atomic_write;
 use crate::engine::runner::TextGenerationRunner;
 use crate::models::{NormalizedEvent, WatcherError};
 
+const ITEM_SUMMARY_TEMPLATE_FILE: &str = "item_summary_prompt.md";
+const SYSTEM_TEMPLATE_FILE: &str = "system_prompt.md";
+const TRANSLATION_ZH_TEMPLATE_FILE: &str = "translation_prompt.zh.md";
+
+const DEFAULT_ITEM_SUMMARY_PROMPT: &str = include_str!("../../templates/item_summary_prompt.md");
+const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../../templates/system_prompt.md");
+const DEFAULT_TRANSLATION_PROMPT_ZH: &str =
+    include_str!("../../templates/translation_prompt.zh.md");
+
+#[derive(Debug, Clone)]
+pub struct ReportTemplates {
+    pub item_summary_prompt: String,
+    pub system_prompt: String,
+    pub translation_prompt_zh: String,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReportOptions {
+    pub include_zh: bool,
+}
+
 pub fn build_system_prompt(topics: &[String]) -> String {
+    render_system_prompt(DEFAULT_SYSTEM_PROMPT, topics)
+}
+
+fn format_topic_descriptions(topics: &[String]) -> String {
     let topic_descriptions: Vec<String> = topics
         .iter()
         .map(|t| match t.as_str() {
@@ -18,10 +43,101 @@ pub fn build_system_prompt(topics: &[String]) -> String {
         .map(|d| d.to_string())
         .collect();
 
-    format!(
-        "You are a technical analyst tracking open-source project changes. Generate a structured daily digest report in Markdown with the following sections:\n\n{}\n\nFor each section, summarize the key changes found in the activity data. Only use the provided metadata (titles, numbers, labels, state, timestamps).",
-        topic_descriptions.join("\n\n")
-    )
+    topic_descriptions.join("\n\n")
+}
+
+fn render_system_prompt(template: &str, topics: &[String]) -> String {
+    template.replace("{{topics}}", &format_topic_descriptions(topics))
+}
+
+pub fn load_report_templates(project_path: &Path) -> Result<ReportTemplates, WatcherError> {
+    Ok(ReportTemplates {
+        item_summary_prompt: load_template(
+            project_path,
+            ITEM_SUMMARY_TEMPLATE_FILE,
+            DEFAULT_ITEM_SUMMARY_PROMPT,
+        )?,
+        system_prompt: load_template(project_path, SYSTEM_TEMPLATE_FILE, DEFAULT_SYSTEM_PROMPT)?,
+        translation_prompt_zh: load_template(
+            project_path,
+            TRANSLATION_ZH_TEMPLATE_FILE,
+            DEFAULT_TRANSLATION_PROMPT_ZH,
+        )?,
+    })
+}
+
+pub fn copy_default_templates(project_path: &Path) -> Result<(), WatcherError> {
+    let templates_dir = project_path.join("templates");
+    fs::create_dir_all(&templates_dir).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to create templates directory {}: {}",
+            templates_dir.display(),
+            e
+        ))
+    })?;
+
+    write_template_if_missing(
+        &templates_dir.join(ITEM_SUMMARY_TEMPLATE_FILE),
+        DEFAULT_ITEM_SUMMARY_PROMPT,
+    )?;
+    write_template_if_missing(
+        &templates_dir.join(SYSTEM_TEMPLATE_FILE),
+        DEFAULT_SYSTEM_PROMPT,
+    )?;
+    write_template_if_missing(
+        &templates_dir.join(TRANSLATION_ZH_TEMPLATE_FILE),
+        DEFAULT_TRANSLATION_PROMPT_ZH,
+    )?;
+
+    Ok(())
+}
+
+fn load_template(
+    project_path: &Path,
+    file_name: &str,
+    default_content: &str,
+) -> Result<String, WatcherError> {
+    let path = project_path.join("templates").join(file_name);
+    if path.exists() {
+        fs::read_to_string(&path).map_err(|e| {
+            WatcherError::Config(format!("Failed to read template {}: {}", path.display(), e))
+        })
+    } else {
+        Ok(default_content.to_string())
+    }
+}
+
+fn write_template_if_missing(path: &Path, content: &str) -> Result<(), WatcherError> {
+    if path.exists() {
+        return Ok(());
+    }
+    atomic_write(path, content)
+}
+
+pub fn build_item_summary_input(events: &[NormalizedEvent]) -> String {
+    let mut content = String::new();
+    content.push_str("# Watcher Event Metadata\n\n");
+    content.push_str("Input contains GitHub metadata and human-readable URLs only.\n\n");
+
+    if events.is_empty() {
+        content.push_str("No activity detected.\n");
+        return content;
+    }
+
+    for event in events {
+        content.push_str(&format!(
+            "## {} #{}\n\n- Title: {}\n- State: {}\n- Labels: [{}]\n- Updated: {}\n- URL: {}\n\n",
+            event.event_type,
+            event.number,
+            event.title,
+            event.state,
+            event.labels.join(", "),
+            event.updated_at,
+            event.html_url,
+        ));
+    }
+
+    content
 }
 
 pub fn build_user_content(events: &[NormalizedEvent]) -> String {
@@ -114,17 +230,13 @@ pub async fn generate_report(
     runner: &dyn TextGenerationRunner,
     topics: &[String],
     events: &[NormalizedEvent],
+    options: ReportOptions,
 ) -> Result<(), WatcherError> {
-    let user_content = build_user_content(events);
-    let system_prompt = build_system_prompt(topics);
-    let summary = runner
-        .generate_summary(&system_prompt, &user_content)
-        .await?;
+    let templates = load_report_templates(project_path)?;
+    let item_notes = generate_item_notes(runner, &templates, events).await?;
+    let summary = generate_daily_report(runner, &templates, topics, &item_notes).await?;
 
-    let report = format!(
-        "# Daily Report - {}\n\n{}\n\n---\n*Generated by Watcher*\n",
-        date_str, summary
-    );
+    let report = build_report_content(runner, &templates, date_str, &summary, options).await?;
 
     write_report(project_path, date_str, &report, false)
 }
@@ -136,15 +248,69 @@ pub async fn write_backfill_report(
     events: &[NormalizedEvent],
     runner: &dyn TextGenerationRunner,
     topics: &[String],
+    options: ReportOptions,
 ) -> Result<(), WatcherError> {
-    let user_content = build_user_content(events);
-    let system_prompt = build_system_prompt(topics);
-    let summary = runner
-        .generate_summary(&system_prompt, &user_content)
-        .await?;
+    let templates = load_report_templates(project_path)?;
+    let item_notes = generate_item_notes(runner, &templates, events).await?;
+    let summary = generate_daily_report(runner, &templates, topics, &item_notes).await?;
 
-    let section = format!("\n## Backfill (run {})\n\n{}\n", run_id, summary);
+    let mut section = format!("\n## Backfill (run {})\n\n{}\n", run_id, summary);
+    if options.include_zh {
+        let translated = translate_report_zh(runner, &templates, &summary).await?;
+        section.push_str(&format!(
+            "\n## Backfill 中文版 (run {})\n\n{}\n",
+            run_id, translated
+        ));
+    }
     write_report(project_path, date_str, &section, true)
+}
+
+pub async fn generate_item_notes(
+    runner: &dyn TextGenerationRunner,
+    templates: &ReportTemplates,
+    events: &[NormalizedEvent],
+) -> Result<String, WatcherError> {
+    let item_input = build_item_summary_input(events);
+    runner
+        .generate_summary(&templates.item_summary_prompt, &item_input)
+        .await
+}
+
+pub async fn generate_daily_report(
+    runner: &dyn TextGenerationRunner,
+    templates: &ReportTemplates,
+    topics: &[String],
+    item_notes: &str,
+) -> Result<String, WatcherError> {
+    let system_prompt = render_system_prompt(&templates.system_prompt, topics);
+    let user_content = format!("## Item Notes\n\n{}", item_notes);
+    runner.generate_summary(&system_prompt, &user_content).await
+}
+
+pub async fn translate_report_zh(
+    runner: &dyn TextGenerationRunner,
+    templates: &ReportTemplates,
+    english_report: &str,
+) -> Result<String, WatcherError> {
+    runner
+        .generate_summary(&templates.translation_prompt_zh, english_report)
+        .await
+}
+
+async fn build_report_content(
+    runner: &dyn TextGenerationRunner,
+    templates: &ReportTemplates,
+    date_str: &str,
+    english_report: &str,
+    options: ReportOptions,
+) -> Result<String, WatcherError> {
+    let mut report = format!("# Daily Report - {}\n\n{}", date_str, english_report);
+    if options.include_zh {
+        let translated = translate_report_zh(runner, templates, english_report).await?;
+        report.push_str(&format!("\n\n---\n\n# 中文版\n\n{}", translated));
+    }
+    report.push_str("\n\n---\n*Generated by Watcher*\n");
+    Ok(report)
 }
 
 fn write_report(
@@ -173,4 +339,149 @@ fn write_report(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn event() -> NormalizedEvent {
+        NormalizedEvent {
+            node_id: "PR_kwDOExample".to_string(),
+            event_type: "pull_request".to_string(),
+            number: 42,
+            title: "Improve runtime scheduler".to_string(),
+            state: "open".to_string(),
+            labels: vec!["runtime".to_string(), "performance".to_string()],
+            updated_at: "2026-05-31T10:00:00Z".to_string(),
+            html_url: "https://github.com/example/repo/pull/42".to_string(),
+        }
+    }
+
+    struct FakeRunner {
+        outputs: Mutex<VecDeque<String>>,
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl FakeRunner {
+        fn new(outputs: Vec<&str>) -> Self {
+            Self {
+                outputs: Mutex::new(outputs.into_iter().map(String::from).collect()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl TextGenerationRunner for FakeRunner {
+        fn generate_summary<'a>(
+            &'a self,
+            system_prompt: &'a str,
+            user_content: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, WatcherError>> + Send + 'a>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((system_prompt.to_string(), user_content.to_string()));
+            let output = self.outputs.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(output) })
+        }
+    }
+
+    #[test]
+    fn test_load_report_templates_prefers_project_override_and_falls_back_to_defaults() {
+        let dir = TempDir::new().unwrap();
+        let templates_dir = dir.path().join("templates");
+        fs::create_dir_all(&templates_dir).unwrap();
+        fs::write(
+            templates_dir.join("system_prompt.md"),
+            "custom system prompt",
+        )
+        .unwrap();
+
+        let templates = load_report_templates(dir.path()).unwrap();
+
+        assert_eq!(templates.system_prompt, "custom system prompt");
+        assert!(templates.item_summary_prompt.contains("Item Notes"));
+        assert!(templates.translation_prompt_zh.contains("Chinese"));
+    }
+
+    #[test]
+    fn test_build_item_summary_input_uses_metadata_and_url_only() {
+        let input = build_item_summary_input(&[event()]);
+
+        assert!(input.contains("pull_request #42"));
+        assert!(input.contains("Improve runtime scheduler"));
+        assert!(input.contains("https://github.com/example/repo/pull/42"));
+        assert!(input.contains("runtime, performance"));
+        assert!(!input.contains("body"));
+        assert!(!input.contains("diff"));
+        assert!(!input.contains("comment"));
+    }
+
+    #[tokio::test]
+    async fn test_generate_report_runs_item_notes_then_daily_report() {
+        let dir = TempDir::new().unwrap();
+        let runner = FakeRunner::new(vec!["item notes", "english report"]);
+
+        generate_report(
+            dir.path(),
+            "2026-05-31",
+            &runner,
+            &["project_updates".to_string()],
+            &[event()],
+            ReportOptions { include_zh: false },
+        )
+        .await
+        .unwrap();
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].0.contains("Item Notes"));
+        assert!(calls[0].1.contains("pull_request #42"));
+        assert!(calls[1].0.contains("Daily Report"));
+        assert!(calls[1].1.contains("item notes"));
+
+        let report = fs::read_to_string(dir.path().join("reports/2026-05-31.md")).unwrap();
+        assert!(report.contains("english report"));
+        assert!(!report.contains("# 中文版"));
+    }
+
+    #[tokio::test]
+    async fn test_generate_report_with_zh_appends_translation_stage() {
+        let dir = TempDir::new().unwrap();
+        let runner = FakeRunner::new(vec!["item notes", "english report", "中文报告"]);
+
+        generate_report(
+            dir.path(),
+            "2026-05-31",
+            &runner,
+            &["project_updates".to_string()],
+            &[event()],
+            ReportOptions { include_zh: true },
+        )
+        .await
+        .unwrap();
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[2].0.contains("Chinese"));
+        assert!(calls[2].1.contains("english report"));
+
+        let report = fs::read_to_string(dir.path().join("reports/2026-05-31.md")).unwrap();
+        assert!(report.contains("english report"));
+        assert!(report.contains("# 中文版"));
+        assert!(report.contains("中文报告"));
+    }
 }

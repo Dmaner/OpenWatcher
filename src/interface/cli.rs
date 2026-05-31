@@ -45,6 +45,10 @@ pub enum Command {
         /// Clear today's local data and reset cursors to today's start before running
         #[arg(long)]
         reset_today: bool,
+
+        /// Append a Chinese translation to the generated report
+        #[arg(long)]
+        zh: bool,
     },
 
     /// Validate configuration and connectivity

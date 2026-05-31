@@ -20,6 +20,13 @@ mod tests {
         assert!(project_path.join("watcher.toml").exists());
         assert!(project_path.join("sources").exists());
         assert!(project_path.join("reports").exists());
+        assert!(project_path.join("templates/system_prompt.md").exists());
+        assert!(project_path
+            .join("templates/item_summary_prompt.md")
+            .exists());
+        assert!(project_path
+            .join("templates/translation_prompt.zh.md")
+            .exists());
 
         let config_content = fs::read_to_string(project_path.join("watcher.toml")).unwrap();
         assert!(config_content.contains("myproject"));
@@ -89,6 +96,23 @@ mod tests {
             .assert()
             .success()
             .stdout(predicate::str::contains("--reset-today"));
+    }
+
+    #[test]
+    fn test_run_help_includes_zh_and_not_language() {
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        let output = cmd
+            .arg("run")
+            .arg("--help")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let help = String::from_utf8(output).unwrap();
+
+        assert!(help.contains("--zh"));
+        assert!(!help.contains("--language"));
     }
 
     #[test]

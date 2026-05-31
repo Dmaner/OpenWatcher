@@ -13,7 +13,9 @@ use watcher::data::github::GitHubClient;
 use watcher::data::source::{add_source, list_sources, remove_source};
 use watcher::engine::collector::Collector;
 use watcher::engine::cursor::{advance_cursor, evaluate_cursor, CursorAction};
-use watcher::engine::report::{generate_report, write_backfill_report};
+use watcher::engine::report::{
+    copy_default_templates, generate_report, write_backfill_report, ReportOptions,
+};
 use watcher::interface::cli::{Cli, Command, ConfigAction, ConfigTarget, SourceAction};
 use watcher::lock::LockFile;
 use watcher::models::{ExitCode, LlmConfig, ProjectConfig, SourceState, WatcherError};
@@ -41,7 +43,8 @@ async fn run_command(cli: Cli) -> Result<ExitCode, WatcherError> {
             project_path,
             since,
             reset_today,
-        } => cmd_run(&project_path, since.as_deref(), reset_today).await,
+            zh,
+        } => cmd_run(&project_path, since.as_deref(), reset_today, zh).await,
         Command::Doctor { project_path } => cmd_doctor(project_path.as_deref()).await,
     }
 }
@@ -85,6 +88,7 @@ fn cmd_init(name: &str) -> Result<ExitCode, WatcherError> {
         .map_err(|e| WatcherError::Config(format!("Failed to create sources directory: {}", e)))?;
     fs::create_dir_all(project_path.join("reports"))
         .map_err(|e| WatcherError::Config(format!("Failed to create reports directory: {}", e)))?;
+    copy_default_templates(project_path)?;
 
     let project_name = project_path
         .file_name()
@@ -101,6 +105,7 @@ fn cmd_init(name: &str) -> Result<ExitCode, WatcherError> {
     log::info!("  {}/watcher.toml", name);
     log::info!("  {}/sources/", name);
     log::info!("  {}/reports/", name);
+    log::info!("  {}/templates/", name);
     log::info!("\nNext steps:");
     log::info!("  watcher config set github-token <token>");
     log::info!("  watcher source add <github-url>");
@@ -334,6 +339,7 @@ async fn cmd_run(
     project_path: &Path,
     since: Option<&str>,
     reset_today: bool,
+    include_zh: bool,
 ) -> Result<ExitCode, WatcherError> {
     if !project_path.join("watcher.toml").exists() {
         return Err(WatcherError::Usage(
@@ -395,6 +401,7 @@ async fn cmd_run(
         run_started_at,
         run_id: &run_id,
         llm_configured,
+        report_options: ReportOptions { include_zh },
     };
 
     if is_backfill {
@@ -567,6 +574,7 @@ struct RunContext<'a> {
     run_started_at: DateTime<Utc>,
     run_id: &'a str,
     llm_configured: bool,
+    report_options: ReportOptions,
 }
 
 async fn run_normal(ctx: &RunContext<'_>) -> Result<ExitCode, WatcherError> {
@@ -578,6 +586,7 @@ async fn run_normal(ctx: &RunContext<'_>) -> Result<ExitCode, WatcherError> {
     let run_started_at = ctx.run_started_at;
     let run_id = ctx.run_id;
     let llm_configured = ctx.llm_configured;
+    let report_options = ctx.report_options;
 
     let mut overall_collection_success = true;
     let mut auth_error_occurred = false;
@@ -749,6 +758,7 @@ async fn run_normal(ctx: &RunContext<'_>) -> Result<ExitCode, WatcherError> {
             &llm_client,
             &project_config.topics,
             &all_events,
+            report_options,
         )
         .await
         {
@@ -830,6 +840,7 @@ async fn run_backfill(ctx: &RunContext<'_>, since_str: &str) -> Result<ExitCode,
     let run_started_at = ctx.run_started_at;
     let run_id = ctx.run_id;
     let llm_configured = ctx.llm_configured;
+    let report_options = ctx.report_options;
 
     let since_date = watcher::data::timewindow::parse_date(since_str)?;
     let days = watcher::data::timewindow::backfill_days(since_date, tz, run_started_at)?;
@@ -989,6 +1000,7 @@ async fn run_backfill(ctx: &RunContext<'_>, since_str: &str) -> Result<ExitCode,
                     &day_events,
                     client,
                     &project_config.topics,
+                    report_options,
                 )
                 .await
                 {
