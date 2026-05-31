@@ -105,7 +105,9 @@ pub struct GitHubIssue {
     pub number: u64,
     pub title: String,
     pub state: String,
+    #[serde(default)]
     pub labels: Vec<GitHubLabel>,
+    pub created_at: String,
     pub updated_at: String,
     pub html_url: String,
     #[serde(default)]
@@ -119,8 +121,12 @@ pub struct GitHubPullRequest {
     pub number: u64,
     pub title: String,
     pub state: String,
+    #[serde(default)]
     pub labels: Vec<GitHubLabel>,
+    pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub merged_at: Option<String>,
     pub html_url: String,
 }
 

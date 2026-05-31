@@ -6,6 +6,18 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn mock_issue_json(id: u64, node_id: &str, number: u64, title: &str, updated_at: &str, has_pr: bool) -> serde_json::Value {
+        mock_issue_json_with_created_at(id, node_id, number, title, updated_at, updated_at, has_pr)
+    }
+
+    fn mock_issue_json_with_created_at(
+        id: u64,
+        node_id: &str,
+        number: u64,
+        title: &str,
+        created_at: &str,
+        updated_at: &str,
+        has_pr: bool,
+    ) -> serde_json::Value {
         let mut issue = serde_json::json!({
             "id": id,
             "node_id": node_id,
@@ -13,6 +25,7 @@ mod tests {
             "title": title,
             "state": "open",
             "labels": [],
+            "created_at": created_at,
             "updated_at": updated_at,
             "html_url": format!("https://github.com/test/repo/issues/{}", number),
         });
@@ -23,6 +36,18 @@ mod tests {
     }
 
     fn mock_pr_json(id: u64, node_id: &str, number: u64, title: &str, updated_at: &str) -> serde_json::Value {
+        mock_pr_json_with_dates(id, node_id, number, title, updated_at, updated_at, None)
+    }
+
+    fn mock_pr_json_with_dates(
+        id: u64,
+        node_id: &str,
+        number: u64,
+        title: &str,
+        created_at: &str,
+        updated_at: &str,
+        merged_at: Option<&str>,
+    ) -> serde_json::Value {
         serde_json::json!({
             "id": id,
             "node_id": node_id,
@@ -30,7 +55,9 @@ mod tests {
             "title": title,
             "state": "open",
             "labels": [],
+            "created_at": created_at,
             "updated_at": updated_at,
+            "merged_at": merged_at,
             "html_url": format!("https://github.com/test/repo/pull/{}", number),
         })
     }
@@ -242,5 +269,86 @@ repo = "repo"
         assert_eq!(result.events.len(), 0);
         assert_eq!(result.raw_issues.len(), 0);
         assert_eq!(result.raw_prs.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_collection_keeps_only_opened_issues_and_opened_or_merged_prs_in_window() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let _proj = setup_project(&dir);
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![
+                mock_issue_json_with_created_at(
+                    1,
+                    "N_issue_today",
+                    1,
+                    "Opened today",
+                    "2026-05-31T10:00:00Z",
+                    "2026-05-31T10:00:00Z",
+                    false,
+                ),
+                mock_issue_json_with_created_at(
+                    2,
+                    "N_issue_old_updated_today",
+                    2,
+                    "Old issue updated today",
+                    "2026-05-30T10:00:00Z",
+                    "2026-05-31T11:00:00Z",
+                    false,
+                ),
+            ]))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![
+                mock_pr_json_with_dates(
+                    100,
+                    "N_pr_opened_today",
+                    100,
+                    "Opened today",
+                    "2026-05-31T09:00:00Z",
+                    "2026-05-31T09:00:00Z",
+                    None,
+                ),
+                mock_pr_json_with_dates(
+                    101,
+                    "N_pr_merged_today",
+                    101,
+                    "Merged today",
+                    "2026-05-20T09:00:00Z",
+                    "2026-05-31T12:00:00Z",
+                    Some("2026-05-31T12:00:00Z"),
+                ),
+                mock_pr_json_with_dates(
+                    102,
+                    "N_pr_old_updated_today",
+                    102,
+                    "Old PR updated today",
+                    "2026-05-20T09:00:00Z",
+                    "2026-05-31T13:00:00Z",
+                    None,
+                ),
+            ]))
+            .mount(&server)
+            .await;
+
+        let client = watcher::github::GitHubClient::with_base_url("test-token".to_string(), server.uri()).unwrap();
+        let collector = watcher::collector::Collector::new(client);
+
+        use chrono::{DateTime, Utc};
+        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z").unwrap().with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z").unwrap().with_timezone(&Utc);
+
+        let result = collector.collect("test", "repo", start, end, None, None).await.unwrap();
+
+        assert_eq!(result.raw_issues.len(), 1);
+        assert_eq!(result.raw_issues[0].node_id, "N_issue_today");
+
+        let pr_node_ids: Vec<&str> = result.raw_prs.iter().map(|pr| pr.node_id.as_str()).collect();
+        assert_eq!(pr_node_ids, vec!["N_pr_opened_today", "N_pr_merged_today"]);
     }
 }

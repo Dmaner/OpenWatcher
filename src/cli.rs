@@ -37,6 +37,10 @@ pub enum Command {
         /// Backfill from a specific date (YYYY-MM-DD)
         #[arg(long)]
         since: Option<String>,
+
+        /// Clear today's local data and reset cursors to today's start before running
+        #[arg(long)]
+        reset_today: bool,
     },
 
     /// Validate configuration and connectivity

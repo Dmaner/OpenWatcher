@@ -1,16 +1,17 @@
 use clap::Parser;
 use chrono::{DateTime, Utc};
 use std::fs;
-use std::path::Path;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process;
 
 use watcher::cli::{Cli, Command, ConfigAction, ConfigTarget, SourceAction};
 use watcher::collector::Collector;
-use watcher::config::{read_global_config, read_project_config, read_source_config, read_source_state, redact_secret, update_global_config, write_project_config};
+use watcher::config::{read_global_config, read_project_config, read_source_config, read_source_state, redact_secret, update_global_config, write_project_config, write_source_state};
 use watcher::cursor::{advance_cursor, evaluate_cursor, CursorAction};
 use watcher::github::GitHubClient;
 use watcher::lock::LockFile;
-use watcher::models::{ExitCode, LlmConfig, ProjectConfig, WatcherError};
+use watcher::models::{ExitCode, LlmConfig, ProjectConfig, SourceState, WatcherError};
 use watcher::report::{generate_report, write_backfill_report};
 use watcher::source::{add_source, list_sources, remove_source};
 
@@ -32,7 +33,11 @@ async fn run_command(cli: Cli) -> Result<ExitCode, WatcherError> {
         Command::Init { name } => cmd_init(&name),
         Command::Config { action } => cmd_config(action).await,
         Command::Source { action } => cmd_source(action),
-        Command::Run { project_path, since } => cmd_run(&project_path, since.as_deref()).await,
+        Command::Run {
+            project_path,
+            since,
+            reset_today,
+        } => cmd_run(&project_path, since.as_deref(), reset_today).await,
         Command::Doctor { project_path } => cmd_doctor(project_path.as_deref()).await,
     }
 }
@@ -199,10 +204,133 @@ fn cmd_source(action: SourceAction) -> Result<ExitCode, WatcherError> {
     Ok(ExitCode::Success)
 }
 
-async fn cmd_run(project_path: &Path, since: Option<&str>) -> Result<ExitCode, WatcherError> {
+fn ensure_llm_configured_for_run(already_configured: bool) -> Result<bool, WatcherError> {
+    if already_configured {
+        return Ok(true);
+    }
+
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(false);
+    }
+
+    println!("LLM is not configured. Watcher can still collect GitHub data without reports.");
+    if !prompt_yes_no("Configure LLM now?", true)? {
+        return Ok(false);
+    }
+
+    println!("Configure an OpenAI-compatible chat completions provider.");
+    let provider = prompt_with_default("Provider", "openai")?;
+    let provider_lower = provider.to_lowercase();
+    let default_base_url = match provider_lower.as_str() {
+        p if p.contains("deepseek") => "https://api.deepseek.com/anthropic",
+        _ => "https://api.openai.com",
+    };
+    let default_model = match provider_lower.as_str() {
+        p if p.contains("deepseek") => "deepseek-v4-pro",
+        _ => "gpt-4o",
+    };
+
+    let base_url = prompt_llm_base_url(default_base_url)?;
+    let model = prompt_with_default("Model", default_model)?;
+    let api_key = prompt_api_key()?;
+
+    update_global_config(|config| {
+        config.llm = Some(LlmConfig {
+            provider,
+            base_url,
+            api_key,
+            model,
+        });
+    })?;
+
+    println!("LLM configuration saved to ~/.watcher/config.toml.");
+    println!("Note: the MVP stores API keys in plaintext with file permission 600 on Unix.");
+    Ok(true)
+}
+
+fn prompt_llm_base_url(default: &str) -> Result<String, WatcherError> {
+    loop {
+        let base_url = prompt_with_default("Base URL", default)?;
+        match watcher::llm::validate_base_url(&base_url) {
+            Ok(()) => return Ok(base_url.trim_end_matches('/').to_string()),
+            Err(e) => {
+                println!("{}", e);
+                println!("Use an API root, for example: https://api.openai.com or https://api.deepseek.com/anthropic");
+            }
+        }
+    }
+}
+
+fn prompt_yes_no(label: &str, default_yes: bool) -> Result<bool, WatcherError> {
+    let suffix = if default_yes { "[Y/n]" } else { "[y/N]" };
+    loop {
+        let answer = prompt(&format!("{} {}", label, suffix))?;
+        let trimmed = answer.trim().to_lowercase();
+        if trimmed.is_empty() {
+            return Ok(default_yes);
+        }
+        match trimmed.as_str() {
+            "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            _ => println!("Please answer y or n."),
+        }
+    }
+}
+
+fn prompt_with_default(label: &str, default: &str) -> Result<String, WatcherError> {
+    let answer = prompt(&format!("{} [{}]", label, default))?;
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn prompt_api_key() -> Result<String, WatcherError> {
+    if let Ok(env_key) = std::env::var("WATCHER_LLM_API_KEY") {
+        let answer = prompt("API key [press Enter to use WATCHER_LLM_API_KEY]")?;
+        let trimmed = answer.trim();
+        if trimmed.is_empty() {
+            return Ok(env_key);
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    println!("API key input is visible. Set WATCHER_LLM_API_KEY first if you do not want to type it here.");
+    loop {
+        let answer = prompt("API key")?;
+        let trimmed = answer.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+        println!("API key is required to save LLM configuration.");
+    }
+}
+
+fn prompt(label: &str) -> Result<String, WatcherError> {
+    print!("{}: ", label);
+    io::stdout()
+        .flush()
+        .map_err(|e| WatcherError::Config(format!("Failed to flush prompt: {}", e)))?;
+
+    let mut value = String::new();
+    io::stdin()
+        .read_line(&mut value)
+        .map_err(|e| WatcherError::Config(format!("Failed to read prompt input: {}", e)))?;
+    Ok(value)
+}
+
+async fn cmd_run(project_path: &Path, since: Option<&str>, reset_today: bool) -> Result<ExitCode, WatcherError> {
     if !project_path.join("watcher.toml").exists() {
         return Err(WatcherError::Usage(
             "Not a watcher project. Run 'watcher init' first.".to_string(),
+        ));
+    }
+
+    if reset_today && since.is_some() {
+        return Err(WatcherError::Usage(
+            "--reset-today cannot be combined with --since. Use normal 'watcher run --reset-today' to rebuild today's data.".to_string(),
         ));
     }
 
@@ -216,7 +344,6 @@ async fn cmd_run(project_path: &Path, since: Option<&str>) -> Result<ExitCode, W
     let is_backfill = since.is_some();
 
     let global_config = read_global_config()?;
-    let llm_configured = global_config.llm.is_some();
 
     let token = std::env::var("WATCHER_GITHUB_TOKEN")
         .ok()
@@ -226,6 +353,7 @@ async fn cmd_run(project_path: &Path, since: Option<&str>) -> Result<ExitCode, W
                 "GitHub token not configured. Run 'watcher config set github-token <token>' or set WATCHER_GITHUB_TOKEN env var.".to_string(),
             )
         })?;
+    let llm_configured = ensure_llm_configured_for_run(global_config.llm.is_some())?;
 
     let client = GitHubClient::new(token)?;
     let collector = Collector::new(client);
@@ -234,6 +362,10 @@ async fn cmd_run(project_path: &Path, since: Option<&str>) -> Result<ExitCode, W
     if !sources_dir.exists() {
         println!("No sources configured. Add one with 'watcher source add <github-url>'.");
         return Ok(ExitCode::Success);
+    }
+
+    if reset_today {
+        reset_today_run(project_path, &sources_dir, tz, run_started_at)?;
     }
 
     // Validate backfill cursor before API calls
@@ -279,6 +411,76 @@ fn validate_backfill_cursor(sources_dir: &Path, tz: chrono_tz::Tz, since_str: &s
     Ok(())
 }
 
+fn reset_today_run(
+    project_path: &Path,
+    sources_dir: &Path,
+    tz: chrono_tz::Tz,
+    run_started_at: DateTime<Utc>,
+) -> Result<(), WatcherError> {
+    let date_str = watcher::timewindow::date_str_for(run_started_at, tz);
+    let (today_start, _) = watcher::timewindow::bootstrap_window(tz, run_started_at)?;
+    let reset_run_id = format!("reset-today-{}", uuid::Uuid::new_v4());
+
+    println!("Resetting today's local data before run.");
+    println!("  Date: {}", date_str);
+    println!("  Cursor reset target: {}", today_start);
+
+    let report_path = project_path.join("reports").join(format!("{}.md", date_str));
+    remove_file_if_exists(&report_path, "report")?;
+
+    for source_dir in load_source_dirs(sources_dir)? {
+        let source_id = source_id_for(&source_dir);
+        println!("  Source {}:", source_id);
+
+        let raw_path = source_dir.join("raw").join(format!("{}.json", date_str));
+        remove_file_if_exists(&raw_path, "raw")?;
+
+        let log_path = source_dir.join("logs").join(format!("{}.md", date_str));
+        remove_file_if_exists(&log_path, "log")?;
+
+        let state = SourceState {
+            last_successful_run_at: today_start.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            last_run_id: reset_run_id.clone(),
+            issues_etag: None,
+            pulls_etag: None,
+        };
+        write_source_state(&source_dir, &state)?;
+        println!("    reset cursor to today's start and cleared ETags.");
+    }
+
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path, label: &str) -> Result<(), WatcherError> {
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| {
+            WatcherError::Config(format!("Failed to remove {} file {}: {}", label, path.display(), e))
+        })?;
+        println!("    removed {} file: {}", label, path.display());
+    }
+    Ok(())
+}
+
+fn load_source_dirs(sources_dir: &Path) -> Result<Vec<PathBuf>, WatcherError> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(sources_dir).map_err(|e| WatcherError::Config(format!("Failed to read sources dir: {}", e)))? {
+        let entry = entry.map_err(|e| WatcherError::Config(format!("Failed to read dir entry: {}", e)))?;
+        if entry.file_type().map_err(|e| WatcherError::Config(format!("Failed to get file type: {}", e)))?.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn source_id_for(source_dir: &Path) -> String {
+    source_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("[unknown-source]")
+        .to_string()
+}
+
 fn setup_run_signal_handler(project_path: &Path) {
     let lock_path = project_path.join(".watcher.lock");
     #[cfg(unix)]
@@ -319,36 +521,76 @@ async fn run_normal(
     let mut overall_collection_success = true;
     let mut auth_error_occurred = false;
     let mut all_events: Vec<watcher::models::NormalizedEvent> = Vec::new();
-    let mut source_results: Vec<(std::path::PathBuf, bool, Option<String>, Option<String>)> = Vec::new();
+    let mut source_results: Vec<(PathBuf, bool, Option<String>, Option<String>)> = Vec::new();
     let date_str = watcher::timewindow::date_str_for(run_started_at, tz);
 
-    for entry in fs::read_dir(sources_dir).map_err(|e| WatcherError::Config(format!("Failed to read sources dir: {}", e)))? {
-        let entry = entry.map_err(|e| WatcherError::Config(format!("Failed to read dir entry: {}", e)))?;
-        if !entry.file_type().map_err(|e| WatcherError::Config(format!("Failed to get file type: {}", e)))?.is_dir() {
-            continue;
-        }
-        let source_dir = entry.path();
-        let source_config = match read_source_config(&source_dir) {
+    let source_dirs = load_source_dirs(sources_dir)?;
+    if source_dirs.is_empty() {
+        println!("No sources configured. Add one with 'watcher source add <github-url>'.");
+        return Ok(ExitCode::Success);
+    }
+
+    println!("Starting watcher run.");
+    println!("  Project: {}", project_path.display());
+    println!("  Date: {}", date_str);
+    println!("  Mode: normal");
+    println!("  Sources: {}", source_dirs.len());
+    if llm_configured {
+        println!("  LLM: configured; report generation enabled.");
+    } else {
+        println!("  LLM: not configured; report generation will be skipped.");
+    }
+
+    for (idx, source_dir) in source_dirs.iter().enumerate() {
+        let source_id = source_id_for(source_dir);
+        let source_config = match read_source_config(source_dir) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(e) => {
+                eprintln!(
+                    "[{}/{}] Source {} skipped: failed to read source config: {}",
+                    idx + 1,
+                    source_dirs.len(),
+                    source_id,
+                    e
+                );
+                continue;
+            }
         };
 
-        let (window_start, window_end) = match read_source_state(&source_dir)? {
-            None => watcher::timewindow::bootstrap_window(tz, run_started_at)?,
+        println!();
+        println!(
+            "[{}/{}] Source: {} ({})",
+            idx + 1,
+            source_dirs.len(),
+            source_config.name,
+            source_config.url
+        );
+
+        let source_state = read_source_state(source_dir)?;
+        let (window_start, window_end, mode) = match &source_state {
+            None => {
+                let (start, end) = watcher::timewindow::bootstrap_window(tz, run_started_at)?;
+                (start, end, "bootstrap")
+            }
             Some(state) => {
                 let last = chrono::DateTime::parse_from_rfc3339(&state.last_successful_run_at)
                     .map_err(|e| WatcherError::Config(format!("Failed to parse cursor timestamp: {}", e)))?
                     .with_timezone(&Utc);
-                watcher::timewindow::incremental_window(last, run_started_at)?
+                let (start, end) = watcher::timewindow::incremental_window(last, run_started_at)?;
+                (start, end, "incremental")
             }
         };
+        println!("  - Window: {} to {} ({})", window_start, window_end, mode);
 
-        // Load persisted ETags
-        let (issues_etag, pulls_etag) = match read_source_state(&source_dir)? {
+        let (issues_etag, pulls_etag) = match source_state {
             Some(state) => (state.issues_etag, state.pulls_etag),
             None => (None, None),
         };
 
+        println!(
+            "  - Fetching GitHub data for {}/{}...",
+            source_config.owner, source_config.repo
+        );
         match collector
             .collect(
                 &source_config.owner,
@@ -361,62 +603,103 @@ async fn run_normal(
             .await
         {
             Ok(result) => {
-                collector.save_raw(&source_dir, &date_str, &result.raw_issues, &result.raw_prs)?;
-                collector.save_delta_log(&source_dir, &date_str, &result.events)?;
+                let issue_count = result.raw_issues.len();
+                let pr_count = result.raw_prs.len();
+                let event_count = result.events.len();
+
+                println!(
+                    "  - Writing local files: sources/{}/raw/{}.json and sources/{}/logs/{}.md",
+                    source_id, date_str, source_id, date_str
+                );
+                collector.save_raw(source_dir, &date_str, &result.raw_issues, &result.raw_prs)
+                    .map_err(|e| {
+                        eprintln!("  [ERROR] Failed to save raw GitHub data for {}: {}", source_config.name, e);
+                        e
+                    })?;
+                collector.save_delta_log(source_dir, &date_str, &result.events)
+                    .map_err(|e| {
+                        eprintln!("  [ERROR] Failed to save delta log for {}: {}", source_config.name, e);
+                        e
+                    })?;
+                println!(
+                    "  [OK] Source complete: {} issue(s), {} pull request(s), {} event(s).",
+                    issue_count, pr_count, event_count
+                );
                 all_events.extend(result.events);
 
                 source_results.push((source_dir.clone(), true, result.issues_etag, result.pulls_etag));
             }
-            Err(WatcherError::Auth(_)) => {
-                eprintln!("Auth error for {}: check your GitHub token.", source_config.name);
+            Err(e @ WatcherError::Auth(_)) => {
+                eprintln!("  [ERROR] Auth error for {}: {}", source_config.name, e);
+                eprintln!("  [HINT] Check your GitHub token with 'watcher config get github_token' or WATCHER_GITHUB_TOKEN.");
                 auth_error_occurred = true;
                 overall_collection_success = false;
                 source_results.push((source_dir.clone(), false, None, None));
             }
             Err(e) => {
-                eprintln!("Failed to collect for {}: {}", source_config.name, e);
+                eprintln!("  [ERROR] Failed to collect for {}: {}", source_config.name, e);
                 overall_collection_success = false;
                 source_results.push((source_dir.clone(), false, None, None));
             }
         }
     }
 
-    // Report generation
     let mut report_success = false;
     if llm_configured && overall_collection_success {
+        println!();
+        println!("Generating LLM report from {} event(s)...", all_events.len());
+        println!("  - Calling configured LLM provider...");
         let llm_config = global_config_llm()?;
         let llm_client = watcher::llm::LlmClient::new(llm_config)?;
         match generate_report(project_path, &date_str, &llm_client, &project_config.topics, &all_events).await {
             Ok(()) => {
-                println!("Report generated: reports/{}.md", date_str);
+                println!("  [OK] Report generated: reports/{}.md", date_str);
                 report_success = true;
             }
             Err(e) => {
-                eprintln!("Failed to generate report: {}", e);
+                eprintln!("  [ERROR] Failed to generate report: {}", e);
             }
         }
     } else if !llm_configured {
-        eprintln!("LLM not configured — reports disabled. Run 'watcher config set llm ...' to enable.");
+        println!();
+        println!("[SKIP] LLM not configured; reports disabled. Run 'watcher config set llm ...' to enable.");
+    } else {
+        println!();
+        println!("[SKIP] LLM report skipped because one or more sources failed.");
     }
 
-    // Cursor advancement per source
+    println!();
+    println!("Updating cursors...");
     for (source_dir, source_success, issues_etag, pulls_etag) in &source_results {
+        let source_id = source_id_for(source_dir);
         if !source_success {
+            println!("  - {}: held because collection failed.", source_id);
             continue;
         }
         let action = evaluate_cursor(*source_success, llm_configured, report_success);
         if matches!(action, CursorAction::Advance) {
             advance_cursor(source_dir, run_id, run_started_at, issues_etag.clone(), pulls_etag.clone())?;
+            println!("  - {}: advanced to {}.", source_id, run_started_at);
+        } else {
+            println!("  - {}: held because report generation did not complete.", source_id);
         }
     }
 
-    println!("Run complete. {} items collected.", all_events.len());
+    println!();
+    println!(
+        "Run complete. {} item(s) collected across {} source(s).",
+        all_events.len(),
+        source_results.len()
+    );
 
     if auth_error_occurred {
+        eprintln!("Run finished with authentication errors. Exit code: {}.", i32::from(ExitCode::AuthError));
         Ok(ExitCode::AuthError)
     } else if !overall_collection_success {
+        eprintln!("Run finished with GitHub/network errors. Exit code: {}.", i32::from(ExitCode::NetworkError));
         Ok(ExitCode::NetworkError)
     } else if llm_configured && !report_success {
+        eprintln!("Run finished with partial success: data was collected, but report generation failed. Exit code: {}.", i32::from(ExitCode::PartialSuccess));
         Ok(ExitCode::PartialSuccess)
     } else {
         Ok(ExitCode::Success)
@@ -436,6 +719,23 @@ async fn run_backfill(
 ) -> Result<ExitCode, WatcherError> {
     let since_date = watcher::timewindow::parse_date(since_str)?;
     let days = watcher::timewindow::backfill_days(since_date, tz, run_started_at)?;
+    let source_dirs = load_source_dirs(sources_dir)?;
+
+    if source_dirs.is_empty() {
+        println!("No sources configured. Add one with 'watcher source add <github-url>'.");
+        return Ok(ExitCode::Success);
+    }
+
+    println!("Starting watcher run.");
+    println!("  Project: {}", project_path.display());
+    println!("  Mode: backfill from {}", since_str);
+    println!("  Days: {}", days.len());
+    println!("  Sources: {}", source_dirs.len());
+    if llm_configured {
+        println!("  LLM: configured; backfill report generation enabled.");
+    } else {
+        println!("  LLM: not configured; reports will be skipped.");
+    }
 
     let llm_client = if llm_configured {
         Some(watcher::llm::LlmClient::new(global_config_llm()?)?)
@@ -448,7 +748,7 @@ async fn run_backfill(
     let mut auth_err = false;
     let mut network_err = false;
 
-    for (day, is_today) in &days {
+    for (day_idx, (day, is_today)) in days.iter().enumerate() {
         let date_str = day.format("%Y-%m-%d").to_string();
         let (window_start, window_end) = if *is_today {
             watcher::timewindow::today_partial_window(tz, run_started_at)?
@@ -457,32 +757,73 @@ async fn run_backfill(
         };
         let mut day_events: Vec<watcher::models::NormalizedEvent> = Vec::new();
 
-        for entry in fs::read_dir(sources_dir).map_err(|e| WatcherError::Config(format!("Failed to read sources dir: {}", e)))? {
-            let entry = entry.map_err(|e| WatcherError::Config(format!("Failed to read dir entry: {}", e)))?;
-            if !entry.file_type().map_err(|e| WatcherError::Config(format!("Failed to get file type: {}", e)))?.is_dir() {
-                continue;
-            }
-            let source_dir = entry.path();
-            let source_config = match read_source_config(&source_dir) {
+        println!();
+        println!(
+            "[day {}/{}] Backfill date: {}",
+            day_idx + 1,
+            days.len(),
+            date_str
+        );
+        println!("  - Window: {} to {}", window_start, window_end);
+
+        for (source_idx, source_dir) in source_dirs.iter().enumerate() {
+            let source_id = source_id_for(source_dir);
+            let source_config = match read_source_config(source_dir) {
                 Ok(c) => c,
-                Err(_) => continue,
+                Err(e) => {
+                    eprintln!(
+                        "  [{}/{}] Source {} skipped: failed to read source config: {}",
+                        source_idx + 1,
+                        source_dirs.len(),
+                        source_id,
+                        e
+                    );
+                    continue;
+                }
             };
 
+            println!(
+                "  [{}/{}] Fetching GitHub data for {} ({})...",
+                source_idx + 1,
+                source_dirs.len(),
+                source_config.name,
+                source_config.url
+            );
             match collector
                 .collect(&source_config.owner, &source_config.repo, window_start, window_end, None, None)
                 .await
             {
                 Ok(result) => {
-                    collector.save_raw(&source_dir, &date_str, &result.raw_issues, &result.raw_prs)?;
-                    collector.save_delta_log(&source_dir, &date_str, &result.events)?;
+                    let issue_count = result.raw_issues.len();
+                    let pr_count = result.raw_prs.len();
+                    let event_count = result.events.len();
+
+                    println!(
+                        "    - Writing local files: sources/{}/raw/{}.json and sources/{}/logs/{}.md",
+                        source_id, date_str, source_id, date_str
+                    );
+                    collector.save_raw(source_dir, &date_str, &result.raw_issues, &result.raw_prs)
+                        .map_err(|e| {
+                            eprintln!("    [ERROR] Failed to save raw GitHub data for {}: {}", source_config.name, e);
+                            e
+                        })?;
+                    collector.save_delta_log(source_dir, &date_str, &result.events)
+                        .map_err(|e| {
+                            eprintln!("    [ERROR] Failed to save delta log for {}: {}", source_config.name, e);
+                            e
+                        })?;
+                    println!(
+                        "    [OK] Source complete: {} issue(s), {} pull request(s), {} event(s).",
+                        issue_count, pr_count, event_count
+                    );
                     day_events.extend(result.events);
                 }
                 Err(WatcherError::Auth(e)) => {
-                    eprintln!("Backfill auth error for {} on {}: {}", source_config.name, date_str, e);
+                    eprintln!("    [ERROR] Backfill auth error for {} on {}: {}", source_config.name, date_str, e);
                     auth_err = true;
                 }
                 Err(e) => {
-                    eprintln!("Backfill error for {} on {}: {}", source_config.name, date_str, e);
+                    eprintln!("    [ERROR] Backfill error for {} on {}: {}", source_config.name, date_str, e);
                     network_err = true;
                 }
             }
@@ -492,24 +833,33 @@ async fn run_backfill(
 
         if let Some(ref client) = llm_client {
             if !day_events.is_empty() {
+                println!("  - Calling LLM provider for {} event(s)...", day_events.len());
                 match write_backfill_report(project_path, &date_str, run_id, &day_events, client, &project_config.topics).await {
-                    Ok(()) => println!("Backfill report appended: reports/{}.md", date_str),
+                    Ok(()) => println!("  [OK] Backfill report appended: reports/{}.md", date_str),
                     Err(e) => {
-                        eprintln!("Backfill report failed for {}: {}", date_str, e);
+                        eprintln!("  [ERROR] Backfill report failed for {}: {}", date_str, e);
                         report_failed = true;
                     }
                 }
+            } else {
+                println!("  [SKIP] No events for {}; LLM report skipped.", date_str);
             }
+        } else {
+            println!("  [SKIP] LLM not configured; report skipped for {}.", date_str);
         }
     }
 
-    println!("Backfill complete. {} items collected across {} day(s).", total_items, days.len());
+    println!();
+    println!("Backfill complete. {} item(s) collected across {} day(s).", total_items, days.len());
 
     if auth_err {
+        eprintln!("Backfill finished with authentication errors. Exit code: {}.", i32::from(ExitCode::AuthError));
         Ok(ExitCode::AuthError)
     } else if network_err {
+        eprintln!("Backfill finished with GitHub/network errors. Exit code: {}.", i32::from(ExitCode::NetworkError));
         Ok(ExitCode::NetworkError)
     } else if report_failed {
+        eprintln!("Backfill finished with partial success: data was collected, but report generation failed. Exit code: {}.", i32::from(ExitCode::PartialSuccess));
         Ok(ExitCode::PartialSuccess)
     } else {
         Ok(ExitCode::Success)

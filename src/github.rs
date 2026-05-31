@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, LINK, USER_AGENT};
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -62,31 +63,45 @@ impl GitHubClient {
             "{}/repos/{}/{}/issues?state=all&sort=updated&direction=asc&per_page=100&since={}",
             self.base_url, owner, repo, since
         );
-        self.fetch_paginated::<GitHubIssue>(&url, etag).await
+        self.fetch_paginated::<GitHubIssue, _>(&url, etag, |_| false).await
     }
 
     pub async fn fetch_pull_requests(
         &self,
         owner: &str,
         repo: &str,
+        window_start: DateTime<Utc>,
         etag: Option<&str>,
     ) -> Result<(Vec<GitHubPullRequest>, Option<String>), WatcherError> {
         let url = format!(
-            "{}/repos/{}/{}/pulls?state=all&sort=updated&direction=asc&per_page=100",
+            "{}/repos/{}/{}/pulls?state=all&sort=updated&direction=desc&per_page=100",
             self.base_url, owner, repo
         );
-        self.fetch_paginated::<GitHubPullRequest>(&url, etag).await
+        self.fetch_paginated::<GitHubPullRequest, _>(&url, etag, move |items| {
+            items.iter().any(|pr| {
+                chrono::DateTime::parse_from_rfc3339(&pr.updated_at)
+                    .map(|updated| updated.with_timezone(&Utc) < window_start)
+                    .unwrap_or(false)
+            })
+        })
+        .await
     }
 
-    async fn fetch_paginated<T: DeserializeOwned>(
+    async fn fetch_paginated<T, F>(
         &self,
         start_url: &str,
         etag: Option<&str>,
-    ) -> Result<(Vec<T>, Option<String>), WatcherError> {
+        mut should_stop_after_page: F,
+    ) -> Result<(Vec<T>, Option<String>), WatcherError>
+    where
+        T: DeserializeOwned,
+        F: FnMut(&[T]) -> bool,
+    {
         let mut all_items = Vec::new();
         let mut next_url = Some(start_url.to_string());
         let mut new_etag: Option<String> = None;
         let mut retry_count = 0u32;
+        let mut page = 1usize;
 
         let mut headers = self.auth_headers();
         if let Some(tag) = etag {
@@ -103,6 +118,7 @@ impl GitHubClient {
                 .map_err(|e| WatcherError::Network(format!("Failed to fetch {}: {}", url, e)))?;
 
             let status = attempt.status();
+            println!("      page {}: HTTP {}", page, status);
 
             if status == StatusCode::NOT_MODIFIED {
                 return Ok((all_items, etag.map(String::from)));
@@ -133,6 +149,10 @@ impl GitHubClient {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(60);
+                println!(
+                    "      page {}: rate limited; retrying after {} second(s).",
+                    page, retry_after
+                );
                 tokio::time::sleep(Duration::from_secs(retry_after.max(1))).await;
                 next_url = Some(url);
                 continue;
@@ -154,17 +174,70 @@ impl GitHubClient {
             }
 
             let link_headers = attempt.headers().clone();
-            let items: Vec<T> = attempt
-                .json()
-                .await
-                .map_err(|e| WatcherError::Network(format!("Failed to parse GitHub response: {}", e)))?;
+            let body = attempt.text().await.map_err(|e| {
+                WatcherError::Network(format!(
+                    "Failed to read GitHub response body for {} (HTTP {}): {}. This usually means a transient network, proxy, or compression failure; retry the command.",
+                    url, status, e
+                ))
+            })?;
+            let items: Vec<T> = serde_json::from_str(&body).map_err(|e| {
+                let github_message = extract_github_message(&body)
+                    .map(|m| format!(" GitHub message: {}.", m))
+                    .unwrap_or_default();
+                WatcherError::Network(format!(
+                    "Failed to parse GitHub JSON response for {} (HTTP {}, expected array): {}.{} Response preview: {}",
+                    url,
+                    status,
+                    e,
+                    github_message,
+                    response_preview(&body)
+                ))
+            })?;
+            let stop_after_page = should_stop_after_page(&items);
+            println!("      page {}: parsed {} item(s).", page, items.len());
             all_items.extend(items);
 
+            if stop_after_page {
+                println!(
+                    "      stopping pagination after page {}; remaining items are older than the run window.",
+                    page
+                );
+                break;
+            }
+
             next_url = parse_next_link(&link_headers);
+            page += 1;
         }
 
         Ok((all_items, new_etag))
     }
+}
+
+fn extract_github_message(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = value.get("message")?.as_str()?;
+    Some(sanitize_preview(message, 240))
+}
+
+fn response_preview(body: &str) -> String {
+    sanitize_preview(body, 500)
+}
+
+fn sanitize_preview(input: &str, max_chars: usize) -> String {
+    let mut preview = String::new();
+    for ch in input.chars().take(max_chars) {
+        match ch {
+            '\n' => preview.push_str("\\n"),
+            '\r' => preview.push_str("\\r"),
+            '\t' => preview.push_str("\\t"),
+            c if c.is_control() => preview.push(' '),
+            c => preview.push(c),
+        }
+    }
+    if input.chars().count() > max_chars {
+        preview.push_str("...");
+    }
+    preview
 }
 
 fn parse_next_link(headers: &HeaderMap) -> Option<String> {

@@ -37,18 +37,26 @@ impl Collector {
     ) -> Result<CollectionResult, WatcherError> {
         let since = window_start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
+        println!("    - Requesting GitHub issues endpoint...");
         let (issues, new_issues_etag) = self.client.fetch_issues(owner, repo, &since, issues_etag).await?;
-        let (prs, new_pulls_etag) = self.client.fetch_pull_requests(owner, repo, pulls_etag).await?;
+        println!("    - Issues response: {} raw item(s).", issues.len());
+
+        println!("    - Requesting GitHub pull requests endpoint...");
+        let (prs, new_pulls_etag) = self
+            .client
+            .fetch_pull_requests(owner, repo, window_start, pulls_etag)
+            .await?;
+        println!("    - Pull requests response: {} raw item(s).", prs.len());
 
         let filtered_issues: Vec<GitHubIssue> = issues
             .into_iter()
             .filter(|i| i.pull_request.is_none())
-            .filter(|i| in_window(&i.updated_at, window_start, window_end))
+            .filter(|i| opened_in_window(&i.created_at, window_start, window_end))
             .collect();
 
         let filtered_prs: Vec<GitHubPullRequest> = prs
             .into_iter()
-            .filter(|pr| in_window(&pr.updated_at, window_start, window_end))
+            .filter(|pr| pr_opened_or_merged_in_window(pr, window_start, window_end))
             .collect();
 
         let issue_events: Vec<NormalizedEvent> = filtered_issues
@@ -63,6 +71,13 @@ impl Collector {
 
         let mut events = issue_events;
         events.extend(pr_events);
+
+        println!(
+            "    - Window filter complete: {} issue(s), {} pull request(s), {} normalized event(s).",
+            filtered_issues.len(),
+            filtered_prs.len(),
+            events.len()
+        );
 
         Ok(CollectionResult {
             events,
@@ -178,6 +193,23 @@ fn in_window(updated_at: &str, window_start: DateTime<Utc>, window_end: DateTime
     } else {
         false
     }
+}
+
+fn opened_in_window(created_at: &str, window_start: DateTime<Utc>, window_end: DateTime<Utc>) -> bool {
+    in_window(created_at, window_start, window_end)
+}
+
+fn pr_opened_or_merged_in_window(
+    pr: &GitHubPullRequest,
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+) -> bool {
+    opened_in_window(&pr.created_at, window_start, window_end)
+        || pr
+            .merged_at
+            .as_deref()
+            .map(|merged_at| in_window(merged_at, window_start, window_end))
+            .unwrap_or(false)
 }
 
 fn read_existing_node_ids(path: &Path) -> HashSet<String> {

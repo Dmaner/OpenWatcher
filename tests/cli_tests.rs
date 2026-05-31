@@ -88,6 +88,38 @@ mod tests {
     }
 
     #[test]
+    fn test_run_help_includes_reset_today() {
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("run")
+            .arg("--help")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("--reset-today"));
+    }
+
+    #[test]
+    fn test_run_rejects_reset_today_with_since() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("run")
+            .arg("--reset-today")
+            .arg("--since")
+            .arg("2026-05-01")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--reset-today cannot be combined with --since"));
+    }
+
+    #[test]
     fn test_init_rejects_path_traversal() {
         let mut cmd = Command::cargo_bin("watcher").unwrap();
         cmd.arg("init")

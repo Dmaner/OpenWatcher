@@ -95,7 +95,12 @@ watcher run my-project
 
 # Backfill from a specific date
 watcher run --since 2026-05-01
+
+# Rebuild today's local data and report
+watcher run --reset-today
 ```
+
+`--reset-today` removes today's raw files, delta logs, and report, then resets each source cursor to today's 00:00 in the project timezone before running again. Use it when you want to regenerate today's collection and LLM summary from scratch.
 
 ### `watcher doctor [project-path]`
 
