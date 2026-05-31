@@ -29,10 +29,7 @@ mod tests {
     #[test]
     fn test_init_rejects_empty_name() {
         let mut cmd = Command::cargo_bin("watcher").unwrap();
-        cmd.arg("init")
-            .arg("")
-            .assert()
-            .failure();
+        cmd.arg("init").arg("").assert().failure();
     }
 
     #[test]
@@ -81,10 +78,7 @@ mod tests {
     fn test_run_fails_outside_project() {
         let dir = TempDir::new().unwrap();
         let mut cmd = Command::cargo_bin("watcher").unwrap();
-        cmd.current_dir(dir.path())
-            .arg("run")
-            .assert()
-            .failure();
+        cmd.current_dir(dir.path()).arg("run").assert().failure();
     }
 
     #[test]
@@ -116,16 +110,15 @@ mod tests {
             .arg("2026-05-01")
             .assert()
             .failure()
-            .stderr(predicate::str::contains("--reset-today cannot be combined with --since"));
+            .stderr(predicate::str::contains(
+                "--reset-today cannot be combined with --since",
+            ));
     }
 
     #[test]
     fn test_init_rejects_path_traversal() {
         let mut cmd = Command::cargo_bin("watcher").unwrap();
-        cmd.arg("init")
-            .arg("../escape")
-            .assert()
-            .failure();
+        cmd.arg("init").arg("../escape").assert().failure();
     }
 
     #[test]
@@ -133,10 +126,7 @@ mod tests {
         let metachars = ["a;b", "a&&b", "a|b", "a$b", "a`b"];
         for name in &metachars {
             let mut cmd = Command::cargo_bin("watcher").unwrap();
-            cmd.arg("init")
-                .arg(name)
-                .assert()
-                .failure();
+            cmd.arg("init").arg(name).assert().failure();
         }
     }
 

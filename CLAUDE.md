@@ -37,17 +37,20 @@ Watcher is a local-first Rust CLI that tracks GitHub repository PR/Issue updates
 | Module | Purpose |
 |---|---|
 | `src/main.rs` | Entry point: CLI dispatch, top-level command handlers for init/config/source/run/doctor. Contains the `cmd_run` orchestration (normal mode vs backfill mode) and all interactive prompts for LLM setup. |
-| `src/cli.rs` | Clap derive structs for `Cli`, `Command`, `ConfigAction`, `ConfigTarget`, `SourceAction`. |
+| `src/interface/` | Interface layer: user-facing CLI surface and command argument parsing. |
+| `src/interface/cli.rs` | Clap derive structs for `Cli`, `Command`, `ConfigAction`, `ConfigTarget`, `SourceAction`. |
+| `src/engine/` | Engine layer: application workflow, data processing, cursor decisions, report generation, and LLM calls. |
+| `src/engine/collector.rs` | `Collector` — fetches issues and PRs via `GitHubClient`, filters them to the time window (issues: opened in window; PRs: opened OR merged in window), normalizes them into `NormalizedEvent`, saves raw NDJSON and Markdown delta logs. Deduplicates by `node_id` both in-batch and against existing files. |
+| `src/engine/llm.rs` | `LlmClient` — supports two protocols detected from the base URL: OpenAI-compatible (`/v1/chat/completions`) when the URL does NOT contain `/anthropic`, and Anthropic-compatible (`/v1/messages` with `x-api-key` header) when it does. |
+| `src/engine/report.rs` | Builds system prompt from project topics, builds user content from events (filters by label for architecture/community sections), calls LLM, and writes Markdown reports. Supports both normal (overwrite) and backfill (append) modes. |
+| `src/engine/cursor.rs` | Cursor management: `advance_cursor()` writes state after success, `evaluate_cursor()` decides whether to advance or hold based on collection + report outcomes. Cursor holds if collection succeeded but LLM report failed (to allow re-run without data loss). |
+| `src/engine/doctor.rs` | `run_doctor()` — validates global config, project config, GitHub token, source accessibility (hits GitHub API per source). |
+| `src/data/` | Data layer: external data access, source metadata management, and time-window retrieval boundaries. |
+| `src/data/github.rs` | `GitHubClient` — paginated GitHub REST API client (issues + pulls endpoints). Handles ETag-based `304 Not Modified`, `403`/`429` rate-limit retry (`Retry-After`, `x-ratelimit-reset`, exponential secondary backoff), and auth error detection (401/403). `extract_owner_repo()` validates and parses GitHub URLs. |
+| `src/data/source.rs` | Source CRUD: `add_source()` (validates URL, generates slug-id, writes `config.toml`), `list_sources()`, `remove_source()`. |
+| `src/data/timewindow.rs` | Time window calculations: bootstrap (today 00:00 → now), incremental (last cursor → now), backfill (date range iterator), day window (full day boundaries). All windows are project-timezone-aware. |
 | `src/models.rs` | Data types: `GlobalConfig`, `LlmConfig`, `ProjectConfig`, `SourceConfig`, `SourceState`, `NormalizedEvent`, `GitHubIssue`, `GitHubPullRequest`, `WatcherError` (error enum with `exit_code()` mapping), `ExitCode` (0–5, semantic). |
 | `src/config.rs` | Read/write for TOML configs. Uses atomic write (write to `.tmp`, then rename) and sets file permissions `0600` on Unix for the global config. `redact_secret()` displays `[set]` instead of raw tokens. |
-| `src/github.rs` | `GitHubClient` — paginated GitHub REST API client (issues + pulls endpoints). Handles ETag-based `304 Not Modified`, rate-limit retry with `retry-after`, and auth error detection (401/403). `extract_owner_repo()` validates and parses GitHub URLs. |
-| `src/collector.rs` | `Collector` — fetches issues and PRs via `GitHubClient`, filters them to the time window (issues: opened in window; PRs: opened OR merged in window), normalizes them into `NormalizedEvent`, saves raw NDJSON and Markdown delta logs. Deduplicates by `node_id` both in-batch and against existing files. |
-| `src/llm.rs` | `LlmClient` — supports two protocols detected from the base URL: OpenAI-compatible (`/v1/chat/completions`) when the URL does NOT contain `/anthropic`, and Anthropic-compatible (`/v1/messages` with `x-api-key` header) when it does. |
-| `src/report.rs` | Builds system prompt from project topics, builds user content from events (filters by label for architecture/community sections), calls LLM, and writes Markdown reports. Supports both normal (overwrite) and backfill (append) modes. |
-| `src/cursor.rs` | Cursor management: `advance_cursor()` writes state after success, `evaluate_cursor()` decides whether to advance or hold based on collection + report outcomes. Cursor holds if collection succeeded but LLM report failed (to allow re-run without data loss). |
-| `src/source.rs` | Source CRUD: `add_source()` (validates URL, generates slug-id, writes `config.toml`), `list_sources()`, `remove_source()`. |
-| `src/timewindow.rs` | Time window calculations: bootstrap (today 00:00 → now), incremental (last cursor → now), backfill (date range iterator), day window (full day boundaries). All windows are project-timezone-aware. |
-| `src/doctor.rs` | `run_doctor()` — validates global config, project config, GitHub token, source accessibility (hits GitHub API per source). |
 | `src/lock.rs` | Advisory file lock (`.watcher.lock`) with PID. Checks whether the PID is alive (Unix: `libc::kill(pid, 0)`). Cleans up on drop and on SIGINT/SIGTERM. |
 
 ### Data Flow (normal run)
@@ -69,6 +72,7 @@ GitHub API → GitHubClient (paginated, ETag-aware)
 - **Exit codes**: 0=Success, 1=Usage, 2=Config, 3=Auth, 4=Network, 5=PartialSuccess (data collected but report failed).
 - **LLM data sent**: Only titles, numbers, labels, state, and timestamps — never issue/PR bodies or comments.
 - **ETags**: Persisted per-source in `state.toml` to avoid re-fetching unchanged data on the issues endpoint.
+- **GitHub rate limits**: Authenticated REST primary budget is treated as 5,000 requests/hour; secondary REST budget is treated as 900 points/minute. Rate-limited responses retry up to 3 times.
 
 ### Testing Patterns
 

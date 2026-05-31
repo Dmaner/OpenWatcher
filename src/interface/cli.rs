@@ -2,7 +2,11 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "watcher", version = "0.1.0", about = "Open-source project intelligence CLI")]
+#[command(
+    name = "watcher",
+    version = "0.1.0",
+    about = "Open-source project intelligence CLI"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -68,9 +72,7 @@ pub enum ConfigAction {
 #[derive(Subcommand)]
 pub enum ConfigTarget {
     /// Set GitHub token
-    GithubToken {
-        token: String,
-    },
+    GithubToken { token: String },
     /// Set LLM provider configuration
     Llm {
         #[arg(long)]

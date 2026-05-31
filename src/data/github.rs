@@ -1,13 +1,19 @@
 use chrono::{DateTime, Utc};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, LINK, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, LINK, USER_AGENT,
+};
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::models::{GitHubIssue, GitHubPullRequest, WatcherError};
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+const GITHUB_PRIMARY_RATE_LIMIT_AUTHENTICATED_PER_HOUR: u32 = 5_000;
+const GITHUB_SECONDARY_REST_POINTS_PER_MINUTE: u32 = 900;
 const MAX_RETRY_ATTEMPTS: u32 = 3;
+const SECONDARY_RATE_LIMIT_DEFAULT_WAIT_SECONDS: u64 = 60;
+const RATE_LIMIT_RESET_SKEW_SECONDS: u64 = 1;
 
 pub struct GitHubClient {
     client: Client,
@@ -26,7 +32,11 @@ impl GitHubClient {
             .user_agent("watcher-cli/0.1.0")
             .build()
             .map_err(|e| WatcherError::Network(format!("Failed to create HTTP client: {}", e)))?;
-        Ok(Self { client, token, base_url })
+        Ok(Self {
+            client,
+            token,
+            base_url,
+        })
     }
 
     fn auth_headers(&self) -> HeaderMap {
@@ -35,7 +45,10 @@ impl GitHubClient {
             AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {}", self.token)).unwrap(),
         );
-        headers.insert(ACCEPT, HeaderValue::from_static("application/vnd.github.v3+json"));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/vnd.github.v3+json"),
+        );
         headers.insert(USER_AGENT, HeaderValue::from_static("watcher-cli/0.1.0"));
         headers
     }
@@ -48,7 +61,9 @@ impl GitHubClient {
             .headers(self.auth_headers())
             .send()
             .await
-            .map_err(|e| WatcherError::Network(format!("Failed to fetch repo {}/{}: {}", owner, repo, e)))?;
+            .map_err(|e| {
+                WatcherError::Network(format!("Failed to fetch repo {}/{}: {}", owner, repo, e))
+            })?;
         Ok(resp)
     }
 
@@ -63,7 +78,8 @@ impl GitHubClient {
             "{}/repos/{}/{}/issues?state=all&sort=updated&direction=asc&per_page=100&since={}",
             self.base_url, owner, repo, since
         );
-        self.fetch_paginated::<GitHubIssue, _>(&url, etag, |_| false).await
+        self.fetch_paginated::<GitHubIssue, _>(&url, etag, |_| false)
+            .await
     }
 
     pub async fn fetch_pull_requests(
@@ -130,32 +146,38 @@ impl GitHubClient {
                 ));
             }
 
+            if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+                if let Some(delay) = rate_limit_retry_delay(
+                    status,
+                    attempt.headers(),
+                    retry_count + 1,
+                    now_epoch_seconds(),
+                ) {
+                    retry_count += 1;
+                    if retry_count > MAX_RETRY_ATTEMPTS {
+                        return Err(WatcherError::Network(format!(
+                            "GitHub rate limit exhausted after {} retry attempt(s). Authenticated REST primary limit is {} requests/hour; secondary REST limit is {} points/minute. Try again after the retry-after or x-ratelimit-reset window.",
+                            MAX_RETRY_ATTEMPTS,
+                            GITHUB_PRIMARY_RATE_LIMIT_AUTHENTICATED_PER_HOUR,
+                            GITHUB_SECONDARY_REST_POINTS_PER_MINUTE
+                        )));
+                    }
+                    println!(
+                        "      page {}: rate limited (HTTP {}); retrying after {} second(s).",
+                        page,
+                        status,
+                        delay.as_secs()
+                    );
+                    tokio::time::sleep(delay).await;
+                    next_url = Some(url);
+                    continue;
+                }
+            }
+
             if status == StatusCode::FORBIDDEN {
                 return Err(WatcherError::Auth(
                     "GitHub access forbidden (HTTP 403). Your token may not have access to this repository or may have exceeded rate limits.".to_string(),
                 ));
-            }
-
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                retry_count += 1;
-                if retry_count > MAX_RETRY_ATTEMPTS {
-                    return Err(WatcherError::Network(
-                        "GitHub rate limit exhausted after retries. Try again later.".to_string(),
-                    ));
-                }
-                let retry_after = attempt
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(60);
-                println!(
-                    "      page {}: rate limited; retrying after {} second(s).",
-                    page, retry_after
-                );
-                tokio::time::sleep(Duration::from_secs(retry_after.max(1))).await;
-                next_url = Some(url);
-                continue;
             }
 
             if !status.is_success() {
@@ -206,6 +228,18 @@ impl GitHubClient {
             }
 
             next_url = parse_next_link(&link_headers);
+            if next_url.is_some() {
+                if let Some(delay) =
+                    primary_rate_limit_reset_delay(&link_headers, now_epoch_seconds())
+                {
+                    println!(
+                        "      primary rate limit exhausted after page {}; waiting {} second(s) before next page.",
+                        page,
+                        delay.as_secs()
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
             page += 1;
         }
 
@@ -255,12 +289,68 @@ fn parse_next_link(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+fn rate_limit_retry_delay(
+    status: StatusCode,
+    headers: &HeaderMap,
+    retry_attempt: u32,
+    now_epoch_seconds: u64,
+) -> Option<Duration> {
+    retry_after_delay(headers)
+        .or_else(|| primary_rate_limit_reset_delay(headers, now_epoch_seconds))
+        .or_else(|| {
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                Some(secondary_rate_limit_backoff(retry_attempt))
+            } else {
+                None
+            }
+        })
+}
+
+fn retry_after_delay(headers: &HeaderMap) -> Option<Duration> {
+    header_u64(headers, "retry-after").map(|seconds| Duration::from_secs(seconds.max(1)))
+}
+
+fn primary_rate_limit_reset_delay(headers: &HeaderMap, now_epoch_seconds: u64) -> Option<Duration> {
+    let remaining = header_u64(headers, "x-ratelimit-remaining")?;
+    if remaining != 0 {
+        return None;
+    }
+    let reset_at = header_u64(headers, "x-ratelimit-reset")?;
+    let wait_seconds = reset_at
+        .saturating_sub(now_epoch_seconds)
+        .saturating_add(RATE_LIMIT_RESET_SKEW_SECONDS)
+        .max(1);
+    Some(Duration::from_secs(wait_seconds))
+}
+
+fn secondary_rate_limit_backoff(retry_attempt: u32) -> Duration {
+    let exponent = retry_attempt.saturating_sub(1).min(5);
+    let multiplier = 2_u64.saturating_pow(exponent);
+    Duration::from_secs(SECONDARY_RATE_LIMIT_DEFAULT_WAIT_SECONDS.saturating_mul(multiplier))
+}
+
+fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn now_epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 pub fn extract_owner_repo(input: &str) -> Result<(String, String), WatcherError> {
     let parsed = url::Url::parse(input)
         .map_err(|_| WatcherError::Usage(format!("Not a valid URL: {}", input)))?;
 
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
-        return Err(WatcherError::Usage("Only https:// GitHub URLs are supported.".to_string()));
+        return Err(WatcherError::Usage(
+            "Only https:// GitHub URLs are supported.".to_string(),
+        ));
     }
     if parsed.host_str() != Some("github.com") {
         return Err(WatcherError::Usage(format!(
@@ -269,10 +359,14 @@ pub fn extract_owner_repo(input: &str) -> Result<(String, String), WatcherError>
         )));
     }
     if parsed.username() != "" || parsed.password().is_some() {
-        return Err(WatcherError::Usage("GitHub URLs must not contain credentials.".to_string()));
+        return Err(WatcherError::Usage(
+            "GitHub URLs must not contain credentials.".to_string(),
+        ));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(WatcherError::Usage("GitHub URLs must not contain query strings or fragments.".to_string()));
+        return Err(WatcherError::Usage(
+            "GitHub URLs must not contain query strings or fragments.".to_string(),
+        ));
     }
 
     let raw_path = parsed.path().trim_end_matches('/');
@@ -286,7 +380,9 @@ pub fn extract_owner_repo(input: &str) -> Result<(String, String), WatcherError>
         )));
     }
     if parts[0].is_empty() || parts[1].is_empty() {
-        return Err(WatcherError::Usage("Repository owner and name must not be empty.".to_string()));
+        return Err(WatcherError::Usage(
+            "Repository owner and name must not be empty.".to_string(),
+        ));
     }
 
     Ok((parts[0].to_string(), parts[1].to_string()))
@@ -335,5 +431,40 @@ mod tests {
             canonical_url("owner", "repo"),
             "https://github.com/owner/repo"
         );
+    }
+
+    #[test]
+    fn test_rate_limit_retry_delay_prefers_retry_after() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("2"));
+        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static("100"));
+
+        let delay = rate_limit_retry_delay(StatusCode::TOO_MANY_REQUESTS, &headers, 1, 95)
+            .expect("429 should produce a retry delay");
+
+        assert_eq!(delay, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_rate_limit_retry_delay_uses_primary_reset_when_remaining_is_zero() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static("100"));
+
+        let delay = rate_limit_retry_delay(StatusCode::FORBIDDEN, &headers, 1, 95)
+            .expect("primary rate limit exhaustion should produce a retry delay");
+
+        assert_eq!(delay, Duration::from_secs(6));
+    }
+
+    #[test]
+    fn test_rate_limit_retry_delay_uses_exponential_secondary_backoff() {
+        let headers = HeaderMap::new();
+
+        let delay = rate_limit_retry_delay(StatusCode::TOO_MANY_REQUESTS, &headers, 2, 95)
+            .expect("429 without headers should still back off");
+
+        assert_eq!(delay, Duration::from_secs(120));
     }
 }

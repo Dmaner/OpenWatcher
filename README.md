@@ -110,6 +110,12 @@ Validate configuration and connectivity:
 watcher doctor
 ```
 
+## GitHub Rate Limiting
+
+Watcher uses authenticated GitHub REST requests. GitHub's primary REST limit for a personal token is 5,000 requests per hour, and common REST `GET` requests count as 1 point against the secondary limit of 900 points per minute.
+
+The GitHub client follows pagination through the `Link` header, uses ETags with `If-None-Match`, retries rate-limited `403`/`429` responses up to 3 times, honors `Retry-After` first, falls back to `x-ratelimit-reset` when `x-ratelimit-remaining` is `0`, and otherwise uses exponential secondary-limit backoff starting at 60 seconds.
+
 ## Directory Structure
 
 ```

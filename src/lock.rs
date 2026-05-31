@@ -14,14 +14,12 @@ impl LockFile {
             if let Ok(content) = fs::read_to_string(&lock_path) {
                 if let Ok(pid) = content.trim().parse::<u32>() {
                     if pid_alive(pid) {
-                        return Err(WatcherError::Usage(
-                            format!(
-                                "Another watcher run is in progress (PID: {}). \
+                        return Err(WatcherError::Usage(format!(
+                            "Another watcher run is in progress (PID: {}). \
                                  If you are sure no other run is active, delete {} and try again.",
-                                pid,
-                                lock_path.display()
-                            )
-                        ));
+                            pid,
+                            lock_path.display()
+                        )));
                     }
                 }
             }

@@ -17,7 +17,10 @@ pub fn resolve_timezone(tz_name: &str) -> Result<Tz, WatcherError> {
         .map_err(|_| WatcherError::Usage(format!("Unknown timezone: {}. Use IANA timezone names (e.g., 'UTC', 'US/Eastern', 'Asia/Shanghai')", tz_name)))
 }
 
-pub fn bootstrap_window(tz: Tz, run_started_at: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>), WatcherError> {
+pub fn bootstrap_window(
+    tz: Tz,
+    run_started_at: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), WatcherError> {
     let local_now = run_started_at.with_timezone(&tz);
     let today_start = local_now
         .date_naive()
@@ -37,7 +40,8 @@ pub fn incremental_window(
 ) -> Result<(DateTime<Utc>, DateTime<Utc>), WatcherError> {
     if last_successful_run_at >= run_started_at {
         return Err(WatcherError::Usage(
-            "No new updates since last successful run. Use --since to backfill an earlier period.".to_string(),
+            "No new updates since last successful run. Use --since to backfill an earlier period."
+                .to_string(),
         ));
     }
     Ok((last_successful_run_at, run_started_at))
@@ -59,7 +63,9 @@ pub fn backfill_days(
     while current <= today {
         let is_today = current == today;
         days.push((current, is_today));
-        current = current.succ_opt().ok_or_else(|| WatcherError::Usage("Date overflow".to_string()))?;
+        current = current
+            .succ_opt()
+            .ok_or_else(|| WatcherError::Usage("Date overflow".to_string()))?;
     }
     Ok(days)
 }
@@ -103,8 +109,12 @@ pub fn today_partial_window(
 }
 
 pub fn parse_date(date_str: &str) -> Result<NaiveDate, WatcherError> {
-    NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
-        .map_err(|_| WatcherError::Usage(format!("Invalid date format: '{}'. Use YYYY-MM-DD.", date_str)))
+    NaiveDate::parse_from_str(date_str, "%Y-%m-%d").map_err(|_| {
+        WatcherError::Usage(format!(
+            "Invalid date format: '{}'. Use YYYY-MM-DD.",
+            date_str
+        ))
+    })
 }
 
 pub fn format_iso8601(dt: DateTime<Utc>) -> String {

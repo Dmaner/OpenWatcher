@@ -1,12 +1,6 @@
-pub mod cli;
-pub mod collector;
 pub mod config;
-pub mod cursor;
-pub mod doctor;
-pub mod github;
-pub mod llm;
+pub mod data;
+pub mod engine;
+pub mod interface;
 pub mod lock;
 pub mod models;
-pub mod report;
-pub mod source;
-pub mod timewindow;

@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::config::atomic_write;
-use crate::github::GitHubClient;
+use crate::data::github::GitHubClient;
 use crate::models::{GitHubIssue, GitHubPullRequest, NormalizedEvent, WatcherError};
 
 pub struct Collector {
@@ -38,7 +38,10 @@ impl Collector {
         let since = window_start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
         println!("    - Requesting GitHub issues endpoint...");
-        let (issues, new_issues_etag) = self.client.fetch_issues(owner, repo, &since, issues_etag).await?;
+        let (issues, new_issues_etag) = self
+            .client
+            .fetch_issues(owner, repo, &since, issues_etag)
+            .await?;
         println!("    - Issues response: {} raw item(s).", issues.len());
 
         println!("    - Requesting GitHub pull requests endpoint...");
@@ -64,10 +67,8 @@ impl Collector {
             .map(NormalizedEvent::from_issue)
             .collect();
 
-        let pr_events: Vec<NormalizedEvent> = filtered_prs
-            .iter()
-            .map(NormalizedEvent::from_pr)
-            .collect();
+        let pr_events: Vec<NormalizedEvent> =
+            filtered_prs.iter().map(NormalizedEvent::from_pr).collect();
 
         let mut events = issue_events;
         events.extend(pr_events);
@@ -147,8 +148,14 @@ impl Collector {
 
         if new_events.is_empty() {
             if !path.exists() {
-                atomic_write(&path, &format!("# {} - No Activity\n\nNo updates found for this period.\n", date_str))
-                    .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
+                atomic_write(
+                    &path,
+                    &format!(
+                        "# {} - No Activity\n\nNo updates found for this period.\n",
+                        date_str
+                    ),
+                )
+                .map_err(|e| WatcherError::Config(format!("Failed to write log: {}", e)))?;
             }
             return Ok(());
         }
@@ -195,7 +202,11 @@ fn in_window(updated_at: &str, window_start: DateTime<Utc>, window_end: DateTime
     }
 }
 
-fn opened_in_window(created_at: &str, window_start: DateTime<Utc>, window_end: DateTime<Utc>) -> bool {
+fn opened_in_window(
+    created_at: &str,
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+) -> bool {
     in_window(created_at, window_start, window_end)
 }
 
@@ -288,10 +299,13 @@ mod tests {
 
         // The dedup function should find the existing node_id
         let existing = read_existing_node_ids(&log_path);
-        assert!(existing.contains("N_pr_abc123"), "node_id should be extracted from metadata comment");
+        assert!(
+            existing.contains("N_pr_abc123"),
+            "node_id should be extracted from metadata comment"
+        );
 
         // Verify a second write would be deduplicated
-        let events = vec![NormalizedEvent {
+        let events = [NormalizedEvent {
             node_id: "N_pr_abc123".to_string(),
             event_type: "pull_request".to_string(),
             number: 42,
@@ -327,7 +341,7 @@ mod tests {
         assert!(existing.contains("N_issue_1"));
 
         // New event with different node_id should NOT be filtered out
-        let events = vec![NormalizedEvent {
+        let events = [NormalizedEvent {
             node_id: "N_issue_2".to_string(),
             event_type: "issue".to_string(),
             number: 2,
@@ -348,7 +362,7 @@ mod tests {
     #[test]
     fn test_in_batch_dedup() {
         // When the same node_id appears twice in a single batch, only one should pass
-        let events = vec![
+        let events = [
             NormalizedEvent {
                 node_id: "N_dup".to_string(),
                 event_type: "issue".to_string(),

@@ -27,16 +27,31 @@ pub fn read_global_config() -> Result<GlobalConfig, WatcherError> {
             llm: None,
         });
     }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| WatcherError::Config(format!("Failed to read global config {}: {}", path.display(), e)))?;
-    toml::from_str(&content)
-        .map_err(|e| WatcherError::Config(format!("Failed to parse global config {}: {}", path.display(), e)))
+    let content = fs::read_to_string(&path).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to read global config {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    toml::from_str(&content).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to parse global config {}: {}",
+            path.display(),
+            e
+        ))
+    })
 }
 
 pub fn write_global_config(config: &GlobalConfig) -> Result<(), WatcherError> {
     let dir = global_config_dir();
-    fs::create_dir_all(&dir)
-        .map_err(|e| WatcherError::Config(format!("Failed to create config directory {}: {}", dir.display(), e)))?;
+    fs::create_dir_all(&dir).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to create config directory {}: {}",
+            dir.display(),
+            e
+        ))
+    })?;
     let path = global_config_path();
     let content = toml::to_string_pretty(config)
         .map_err(|e| WatcherError::Config(format!("Failed to serialize global config: {}", e)))?;
@@ -65,13 +80,26 @@ where
 
 pub fn read_project_config(project_path: &Path) -> Result<ProjectConfig, WatcherError> {
     let path = project_path.join("watcher.toml");
-    let content = fs::read_to_string(&path)
-        .map_err(|e| WatcherError::Config(format!("Failed to read project config {}: {}", path.display(), e)))?;
-    toml::from_str(&content)
-        .map_err(|e| WatcherError::Config(format!("Failed to parse project config {}: {}", path.display(), e)))
+    let content = fs::read_to_string(&path).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to read project config {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    toml::from_str(&content).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to parse project config {}: {}",
+            path.display(),
+            e
+        ))
+    })
 }
 
-pub fn write_project_config(project_path: &Path, config: &ProjectConfig) -> Result<(), WatcherError> {
+pub fn write_project_config(
+    project_path: &Path,
+    config: &ProjectConfig,
+) -> Result<(), WatcherError> {
     let path = project_path.join("watcher.toml");
     let content = toml::to_string_pretty(config)
         .map_err(|e| WatcherError::Config(format!("Failed to serialize project config: {}", e)))?;
@@ -81,15 +109,30 @@ pub fn write_project_config(project_path: &Path, config: &ProjectConfig) -> Resu
 
 pub fn read_source_config(source_dir: &Path) -> Result<SourceConfig, WatcherError> {
     let path = source_dir.join("config.toml");
-    let content = fs::read_to_string(&path)
-        .map_err(|e| WatcherError::Config(format!("Failed to read source config {}: {}", path.display(), e)))?;
-    toml::from_str(&content)
-        .map_err(|e| WatcherError::Config(format!("Failed to parse source config {}: {}", path.display(), e)))
+    let content = fs::read_to_string(&path).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to read source config {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    toml::from_str(&content).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to parse source config {}: {}",
+            path.display(),
+            e
+        ))
+    })
 }
 
 pub fn write_source_config(source_dir: &Path, config: &SourceConfig) -> Result<(), WatcherError> {
-    fs::create_dir_all(source_dir)
-        .map_err(|e| WatcherError::Config(format!("Failed to create source directory {}: {}", source_dir.display(), e)))?;
+    fs::create_dir_all(source_dir).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to create source directory {}: {}",
+            source_dir.display(),
+            e
+        ))
+    })?;
     let path = source_dir.join("config.toml");
     let content = toml::to_string_pretty(config)
         .map_err(|e| WatcherError::Config(format!("Failed to serialize source config: {}", e)))?;
@@ -102,10 +145,20 @@ pub fn read_source_state(source_dir: &Path) -> Result<Option<SourceState>, Watch
     if !path.exists() {
         return Ok(None);
     }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| WatcherError::Config(format!("Failed to read source state {}: {}", path.display(), e)))?;
-    let state: SourceState = toml::from_str(&content)
-        .map_err(|e| WatcherError::Config(format!("Failed to parse source state {}: {}", path.display(), e)))?;
+    let content = fs::read_to_string(&path).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to read source state {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    let state: SourceState = toml::from_str(&content).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to parse source state {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
     Ok(Some(state))
 }
 
@@ -121,18 +174,37 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<(), WatcherError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let temp_path = dir.join(format!(
         ".{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("temp")
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("temp")
     ));
-    let mut file = fs::File::create(&temp_path)
-        .map_err(|e| WatcherError::Config(format!("Failed to create temp file {}: {}", temp_path.display(), e)))?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| WatcherError::Config(format!("Failed to write temp file {}: {}", temp_path.display(), e)))?;
-    file.flush()
-        .map_err(|e| WatcherError::Config(format!("Failed to flush temp file {}: {}", temp_path.display(), e)))?;
-    fs::rename(&temp_path, path)
-        .map_err(|e| WatcherError::Config(format!("Failed to rename {} to {}: {}", temp_path.display(), path.display(), e)))?;
+    let mut file = fs::File::create(&temp_path).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to create temp file {}: {}",
+            temp_path.display(),
+            e
+        ))
+    })?;
+    file.write_all(content.as_bytes()).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to write temp file {}: {}",
+            temp_path.display(),
+            e
+        ))
+    })?;
+    file.flush().map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to flush temp file {}: {}",
+            temp_path.display(),
+            e
+        ))
+    })?;
+    fs::rename(&temp_path, path).map_err(|e| {
+        WatcherError::Config(format!(
+            "Failed to rename {} to {}: {}",
+            temp_path.display(),
+            path.display(),
+            e
+        ))
+    })?;
     Ok(())
 }
 

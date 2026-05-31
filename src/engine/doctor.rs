@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::config::{global_config_path, read_global_config, read_project_config};
-use crate::github::GitHubClient;
+use crate::data::github::GitHubClient;
 use crate::models::{ExitCode, WatcherError};
 
 pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, WatcherError> {
@@ -28,8 +28,15 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
             match &config.llm {
                 Some(llm) => {
                     let has_env_key = std::env::var("WATCHER_LLM_API_KEY").is_ok();
-                    let key_status = if has_env_key { "[set via env]" } else { "[set]" };
-                    println!("  LLM: configured (provider: {}, model: {}, api_key: {})", llm.provider, llm.model, key_status);
+                    let key_status = if has_env_key {
+                        "[set via env]"
+                    } else {
+                        "[set]"
+                    };
+                    println!(
+                        "  LLM: configured (provider: {}, model: {}, api_key: {})",
+                        llm.provider, llm.model, key_status
+                    );
                 }
                 None => {
                     warnings.push("LLM not configured (reports disabled). Run 'watcher config set llm ...' to enable.".to_string());
@@ -40,7 +47,10 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
             if config_path.exists() {
                 issues.push(format!("Global config parse error: {}", e));
             } else {
-                println!("[INFO] Global config not found at {}. Run 'watcher config set' to create it.", config_path.display());
+                println!(
+                    "[INFO] Global config not found at {}. Run 'watcher config set' to create it.",
+                    config_path.display()
+                );
             }
         }
     }
@@ -56,7 +66,9 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
                 let sources_dir = proj_path.join("sources");
                 if sources_dir.exists() {
                     let has_token = std::env::var("WATCHER_GITHUB_TOKEN").is_ok()
-                        || read_global_config().map(|c| c.github_token.is_some()).unwrap_or(false);
+                        || read_global_config()
+                            .map(|c| c.github_token.is_some())
+                            .unwrap_or(false);
 
                     if has_token {
                         let token = std::env::var("WATCHER_GITHUB_TOKEN")
@@ -64,13 +76,26 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
                             .or_else(|| read_global_config().ok().and_then(|c| c.github_token))
                             .unwrap_or_default();
                         let client = GitHubClient::new(token)?;
-                        for entry in fs::read_dir(&sources_dir).map_err(|e| WatcherError::Config(format!("Failed to read sources dir: {}", e)))? {
-                            let entry = entry.map_err(|e| WatcherError::Config(format!("Failed to read dir entry: {}", e)))?;
-                            if entry.file_type().map_err(|e| WatcherError::Config(format!("Failed to get file type: {}", e)))?.is_dir() {
+                        for entry in fs::read_dir(&sources_dir).map_err(|e| {
+                            WatcherError::Config(format!("Failed to read sources dir: {}", e))
+                        })? {
+                            let entry = entry.map_err(|e| {
+                                WatcherError::Config(format!("Failed to read dir entry: {}", e))
+                            })?;
+                            if entry
+                                .file_type()
+                                .map_err(|e| {
+                                    WatcherError::Config(format!("Failed to get file type: {}", e))
+                                })?
+                                .is_dir()
+                            {
                                 let source_id = entry.file_name().to_string_lossy().to_string();
                                 match crate::config::read_source_config(&entry.path()) {
                                     Ok(source_config) => {
-                                        match client.get_repo(&source_config.owner, &source_config.repo).await {
+                                        match client
+                                            .get_repo(&source_config.owner, &source_config.repo)
+                                            .await
+                                        {
                                             Ok(resp) if resp.status().is_success() => {
                                                 println!("  Source {}: accessible", source_id);
                                             }
@@ -82,18 +107,23 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
                                                 ));
                                             }
                                             Err(e) => {
-                                                warnings.push(format!("Source {}: error checking - {}", source_id, e));
+                                                warnings.push(format!(
+                                                    "Source {}: error checking - {}",
+                                                    source_id, e
+                                                ));
                                             }
                                         }
                                     }
                                     Err(_) => {
-                                        warnings.push(format!("Source {}: invalid config", source_id));
+                                        warnings
+                                            .push(format!("Source {}: invalid config", source_id));
                                     }
                                 }
                             }
                         }
                     } else {
-                        warnings.push("Cannot check sources: no GitHub token configured.".to_string());
+                        warnings
+                            .push("Cannot check sources: no GitHub token configured.".to_string());
                     }
                 } else {
                     println!("  Sources: none configured");
@@ -102,14 +132,20 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
                 // Check sources/ writability
                 match fs::create_dir_all(&sources_dir) {
                     Ok(_) => println!("[OK] Sources directory writable: {}", sources_dir.display()),
-                    Err(_) => issues.push(format!("Sources directory not writable: {}", sources_dir.display())),
+                    Err(_) => issues.push(format!(
+                        "Sources directory not writable: {}",
+                        sources_dir.display()
+                    )),
                 }
 
                 // Check reports/ writability
                 let reports_dir = proj_path.join("reports");
                 match fs::create_dir_all(&reports_dir) {
                     Ok(_) => println!("[OK] Reports directory writable: {}", reports_dir.display()),
-                    Err(_) => issues.push(format!("Reports directory not writable: {}", reports_dir.display())),
+                    Err(_) => issues.push(format!(
+                        "Reports directory not writable: {}",
+                        reports_dir.display()
+                    )),
                 }
             }
             Err(e) => {
@@ -129,7 +165,10 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
         Ok(ExitCode::ConfigError)
     } else {
         if !warnings.is_empty() {
-            println!("\nDoctor found {} warning(s) but no blocking issues.", warnings.len());
+            println!(
+                "\nDoctor found {} warning(s) but no blocking issues.",
+                warnings.len()
+            );
         } else {
             println!("\nAll checks passed.");
         }

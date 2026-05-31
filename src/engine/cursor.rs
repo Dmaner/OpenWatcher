@@ -25,13 +25,12 @@ pub fn update_etags(
     issues_etag: Option<String>,
     pulls_etag: Option<String>,
 ) -> Result<(), WatcherError> {
-    let mut state = read_source_state(source_dir)?
-        .unwrap_or(SourceState {
-            last_successful_run_at: String::new(),
-            last_run_id: String::new(),
-            issues_etag: None,
-            pulls_etag: None,
-        });
+    let mut state = read_source_state(source_dir)?.unwrap_or(SourceState {
+        last_successful_run_at: String::new(),
+        last_run_id: String::new(),
+        issues_etag: None,
+        pulls_etag: None,
+    });
     state.issues_etag = issues_etag.or(state.issues_etag);
     state.pulls_etag = pulls_etag.or(state.pulls_etag);
     write_source_state(source_dir, &state)
@@ -73,7 +72,14 @@ mod tests {
         let window_end = DateTime::parse_from_rfc3339("2026-05-31T10:30:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        advance_cursor(&source_dir, "test-run-id", window_end, Some("etag-issues".to_string()), Some("etag-pulls".to_string())).unwrap();
+        advance_cursor(
+            &source_dir,
+            "test-run-id",
+            window_end,
+            Some("etag-issues".to_string()),
+            Some("etag-pulls".to_string()),
+        )
+        .unwrap();
 
         let state = current_cursor(&source_dir).unwrap().unwrap();
         assert_eq!(state.last_successful_run_at, "2026-05-31T10:30:00Z");

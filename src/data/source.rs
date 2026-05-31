@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::config::{read_source_config, write_source_config};
-use crate::github;
+use crate::data::github;
 use crate::models::{SourceConfig, WatcherError};
 
 pub fn generate_source_id(owner: &str, repo: &str) -> String {
@@ -46,13 +46,22 @@ pub fn list_sources(project_path: &Path) -> Result<(), WatcherError> {
 
     println!("Sources:");
     for entry in entries {
-        let entry = entry.map_err(|e| WatcherError::Config(format!("Failed to read dir entry: {}", e)))?;
-        if entry.file_type().map_err(|e| WatcherError::Config(format!("Failed to get file type: {}", e)))?.is_dir() {
+        let entry =
+            entry.map_err(|e| WatcherError::Config(format!("Failed to read dir entry: {}", e)))?;
+        if entry
+            .file_type()
+            .map_err(|e| WatcherError::Config(format!("Failed to get file type: {}", e)))?
+            .is_dir()
+        {
             let source_id = entry.file_name().to_string_lossy().to_string();
             match read_source_config(&entry.path()) {
                 Ok(config) => {
                     let has_state = entry.path().join("state.toml").exists();
-                    let status = if has_state { "has been run" } else { "not yet run" };
+                    let status = if has_state {
+                        "has been run"
+                    } else {
+                        "not yet run"
+                    };
                     println!("  {} - {} ({})", source_id, config.url, status);
                 }
                 Err(_) => {
@@ -64,15 +73,25 @@ pub fn list_sources(project_path: &Path) -> Result<(), WatcherError> {
     Ok(())
 }
 
-pub fn remove_source(project_path: &Path, source_id: &str, confirm: bool) -> Result<(), WatcherError> {
+pub fn remove_source(
+    project_path: &Path,
+    source_id: &str,
+    confirm: bool,
+) -> Result<(), WatcherError> {
     let source_dir = project_path.join("sources").join(source_id);
 
     if !source_dir.exists() {
-        return Err(WatcherError::Usage(format!("Source '{}' not found.", source_id)));
+        return Err(WatcherError::Usage(format!(
+            "Source '{}' not found.",
+            source_id
+        )));
     }
 
     if !confirm {
-        println!("This will remove source '{}' and all its data. Use --yes to confirm.", source_id);
+        println!(
+            "This will remove source '{}' and all its data. Use --yes to confirm.",
+            source_id
+        );
         return Ok(());
     }
 

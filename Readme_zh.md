@@ -229,6 +229,19 @@ watcher doctor <project-path>
 
 LLM 未配置只是 warning，因为报告生成是可选能力。
 
+## GitHub 限流策略
+
+Watcher 使用带 token 的 GitHub REST 请求。按 GitHub 当前 REST API 规则，personal token 的 primary limit 是每小时 5,000 次请求；多数 REST `GET` 请求按 1 point 计入 secondary limit，secondary REST 限额是每分钟 900 points。
+
+当前实现的策略：
+
+- 每页最多请求 100 条，按 `Link` header 继续分页。
+- 使用 ETag / `If-None-Match`，未变化时接受 `304 Not Modified`，避免重复拉取。
+- 对 `403` / `429` 限流响应最多重试 3 次。
+- 优先遵守 `Retry-After`。
+- 如果 `x-ratelimit-remaining = 0`，按 `x-ratelimit-reset` 计算等待时间。
+- 如果没有明确 reset 时间，则按 secondary limit 使用指数退避，起始等待 60 秒。
+
 ## 运行后的项目数据结构
 
 一个典型 Watcher 项目运行后会长这样：

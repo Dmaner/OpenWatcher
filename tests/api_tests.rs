@@ -5,7 +5,14 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn mock_issue_json(id: u64, node_id: &str, number: u64, title: &str, updated_at: &str, has_pr: bool) -> serde_json::Value {
+    fn mock_issue_json(
+        id: u64,
+        node_id: &str,
+        number: u64,
+        title: &str,
+        updated_at: &str,
+        has_pr: bool,
+    ) -> serde_json::Value {
         mock_issue_json_with_created_at(id, node_id, number, title, updated_at, updated_at, has_pr)
     }
 
@@ -35,7 +42,13 @@ mod tests {
         issue
     }
 
-    fn mock_pr_json(id: u64, node_id: &str, number: u64, title: &str, updated_at: &str) -> serde_json::Value {
+    fn mock_pr_json(
+        id: u64,
+        node_id: &str,
+        number: u64,
+        title: &str,
+        updated_at: &str,
+    ) -> serde_json::Value {
         mock_pr_json_with_dates(id, node_id, number, title, updated_at, updated_at, None)
     }
 
@@ -100,28 +113,50 @@ repo = "repo"
 
         Mock::given(method("GET"))
             .and(path("/repos/test/repo/issues"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vec![
-                mock_issue_json(1, "N_issue_1", 1, "Fix bug", updated, false),
-            ]))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![mock_issue_json(
+                    1,
+                    "N_issue_1",
+                    1,
+                    "Fix bug",
+                    updated,
+                    false,
+                )]),
+            )
             .mount(&server)
             .await;
 
         Mock::given(method("GET"))
             .and(path("/repos/test/repo/pulls"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vec![
-                mock_pr_json(100, "N_pr_100", 100, "Add feature", updated),
-            ]))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![mock_pr_json(
+                100,
+                "N_pr_100",
+                100,
+                "Add feature",
+                updated,
+            )]))
             .mount(&server)
             .await;
 
-        let client = watcher::github::GitHubClient::with_base_url("test-token".to_string(), server.uri()).unwrap();
-        let collector = watcher::collector::Collector::new(client);
+        let client = watcher::data::github::GitHubClient::with_base_url(
+            "test-token".to_string(),
+            server.uri(),
+        )
+        .unwrap();
+        let collector = watcher::engine::collector::Collector::new(client);
 
         use chrono::{DateTime, Utc};
-        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z").unwrap().with_timezone(&Utc);
-        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z").unwrap().with_timezone(&Utc);
+        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
 
-        let result = collector.collect("test", "repo", start, end, None, None).await.unwrap();
+        let result = collector
+            .collect("test", "repo", start, end, None, None)
+            .await
+            .unwrap();
 
         assert_eq!(result.events.len(), 2);
         assert!(result.events.iter().any(|e| e.event_type == "issue"));
@@ -150,23 +185,42 @@ repo = "repo"
 
         Mock::given(method("GET"))
             .and(path("/repos/test/repo/pulls"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vec![
-                mock_pr_json(100, "N_pr_100", 2, "Actually a PR", updated),
-            ]))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![mock_pr_json(
+                100,
+                "N_pr_100",
+                2,
+                "Actually a PR",
+                updated,
+            )]))
             .mount(&server)
             .await;
 
-        let client = watcher::github::GitHubClient::with_base_url("test-token".to_string(), server.uri()).unwrap();
-        let collector = watcher::collector::Collector::new(client);
+        let client = watcher::data::github::GitHubClient::with_base_url(
+            "test-token".to_string(),
+            server.uri(),
+        )
+        .unwrap();
+        let collector = watcher::engine::collector::Collector::new(client);
 
         use chrono::{DateTime, Utc};
-        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z").unwrap().with_timezone(&Utc);
-        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z").unwrap().with_timezone(&Utc);
+        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
 
-        let result = collector.collect("test", "repo", start, end, None, None).await.unwrap();
+        let result = collector
+            .collect("test", "repo", start, end, None, None)
+            .await
+            .unwrap();
 
         // PR-shaped item in /issues should be filtered from events
-        let issue_events: Vec<_> = result.events.iter().filter(|e| e.event_type == "issue").collect();
+        let issue_events: Vec<_> = result
+            .events
+            .iter()
+            .filter(|e| e.event_type == "issue")
+            .collect();
         assert_eq!(issue_events.len(), 1);
         assert_eq!(issue_events[0].number, 1);
         // Raw issues should also have PR-shaped items filtered
@@ -192,14 +246,24 @@ repo = "repo"
             .mount(&server)
             .await;
 
-        let client = watcher::github::GitHubClient::with_base_url("bad-token".to_string(), server.uri()).unwrap();
-        let collector = watcher::collector::Collector::new(client);
+        let client = watcher::data::github::GitHubClient::with_base_url(
+            "bad-token".to_string(),
+            server.uri(),
+        )
+        .unwrap();
+        let collector = watcher::engine::collector::Collector::new(client);
 
         use chrono::{DateTime, Utc};
-        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z").unwrap().with_timezone(&Utc);
-        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z").unwrap().with_timezone(&Utc);
+        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
 
-        let result = collector.collect("test", "repo", start, end, None, None).await;
+        let result = collector
+            .collect("test", "repo", start, end, None, None)
+            .await;
         assert!(result.is_err());
         match result.unwrap_err() {
             watcher::models::WatcherError::Auth(_) => {}
@@ -225,19 +289,73 @@ repo = "repo"
             .mount(&server)
             .await;
 
-        let client = watcher::github::GitHubClient::with_base_url("bad-token".to_string(), server.uri()).unwrap();
-        let collector = watcher::collector::Collector::new(client);
+        let client = watcher::data::github::GitHubClient::with_base_url(
+            "bad-token".to_string(),
+            server.uri(),
+        )
+        .unwrap();
+        let collector = watcher::engine::collector::Collector::new(client);
 
         use chrono::{DateTime, Utc};
-        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z").unwrap().with_timezone(&Utc);
-        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z").unwrap().with_timezone(&Utc);
+        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
 
-        let result = collector.collect("test", "repo", start, end, None, None).await;
+        let result = collector
+            .collect("test", "repo", start, end, None, None)
+            .await;
         assert!(result.is_err());
         match result.unwrap_err() {
             watcher::models::WatcherError::Auth(_) => {}
             other => panic!("Expected Auth error, got {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn test_github_retries_429_with_retry_after() {
+        let server = MockServer::start().await;
+        let updated = "2026-05-31T10:00:00Z";
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![mock_issue_json(
+                    1,
+                    "N_issue_after_retry",
+                    1,
+                    "Retry succeeds",
+                    updated,
+                    false,
+                )]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = watcher::data::github::GitHubClient::with_base_url(
+            "test-token".to_string(),
+            server.uri(),
+        )
+        .unwrap();
+
+        let (issues, _) = client
+            .fetch_issues("test", "repo", "2026-05-31T00:00:00Z", None)
+            .await
+            .unwrap();
+
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].node_id, "N_issue_after_retry");
     }
 
     #[tokio::test]
@@ -258,14 +376,25 @@ repo = "repo"
             .mount(&server)
             .await;
 
-        let client = watcher::github::GitHubClient::with_base_url("test-token".to_string(), server.uri()).unwrap();
-        let collector = watcher::collector::Collector::new(client);
+        let client = watcher::data::github::GitHubClient::with_base_url(
+            "test-token".to_string(),
+            server.uri(),
+        )
+        .unwrap();
+        let collector = watcher::engine::collector::Collector::new(client);
 
         use chrono::{DateTime, Utc};
-        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z").unwrap().with_timezone(&Utc);
-        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z").unwrap().with_timezone(&Utc);
+        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
 
-        let result = collector.collect("test", "repo", start, end, None, None).await.unwrap();
+        let result = collector
+            .collect("test", "repo", start, end, None, None)
+            .await
+            .unwrap();
         assert_eq!(result.events.len(), 0);
         assert_eq!(result.raw_issues.len(), 0);
         assert_eq!(result.raw_prs.len(), 0);
@@ -336,19 +465,34 @@ repo = "repo"
             .mount(&server)
             .await;
 
-        let client = watcher::github::GitHubClient::with_base_url("test-token".to_string(), server.uri()).unwrap();
-        let collector = watcher::collector::Collector::new(client);
+        let client = watcher::data::github::GitHubClient::with_base_url(
+            "test-token".to_string(),
+            server.uri(),
+        )
+        .unwrap();
+        let collector = watcher::engine::collector::Collector::new(client);
 
         use chrono::{DateTime, Utc};
-        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z").unwrap().with_timezone(&Utc);
-        let end = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z").unwrap().with_timezone(&Utc);
+        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
 
-        let result = collector.collect("test", "repo", start, end, None, None).await.unwrap();
+        let result = collector
+            .collect("test", "repo", start, end, None, None)
+            .await
+            .unwrap();
 
         assert_eq!(result.raw_issues.len(), 1);
         assert_eq!(result.raw_issues[0].node_id, "N_issue_today");
 
-        let pr_node_ids: Vec<&str> = result.raw_prs.iter().map(|pr| pr.node_id.as_str()).collect();
+        let pr_node_ids: Vec<&str> = result
+            .raw_prs
+            .iter()
+            .map(|pr| pr.node_id.as_str())
+            .collect();
         assert_eq!(pr_node_ids, vec!["N_pr_opened_today", "N_pr_merged_today"]);
     }
 }

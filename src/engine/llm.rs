@@ -75,18 +75,38 @@ impl LlmClient {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()
-            .map_err(|e| WatcherError::Config(format!("Failed to create LLM HTTP client: {}", e)))?;
-        Ok(Self { config, http, protocol })
+            .map_err(|e| {
+                WatcherError::Config(format!("Failed to create LLM HTTP client: {}", e))
+            })?;
+        Ok(Self {
+            config,
+            http,
+            protocol,
+        })
     }
 
-    pub async fn generate_summary(&self, system_prompt: &str, user_content: &str) -> Result<String, WatcherError> {
+    pub async fn generate_summary(
+        &self,
+        system_prompt: &str,
+        user_content: &str,
+    ) -> Result<String, WatcherError> {
         match self.protocol {
-            LlmProtocol::OpenAi => self.generate_openai_summary(system_prompt, user_content).await,
-            LlmProtocol::Anthropic => self.generate_anthropic_summary(system_prompt, user_content).await,
+            LlmProtocol::OpenAi => {
+                self.generate_openai_summary(system_prompt, user_content)
+                    .await
+            }
+            LlmProtocol::Anthropic => {
+                self.generate_anthropic_summary(system_prompt, user_content)
+                    .await
+            }
         }
     }
 
-    async fn generate_openai_summary(&self, system_prompt: &str, user_content: &str) -> Result<String, WatcherError> {
+    async fn generate_openai_summary(
+        &self,
+        system_prompt: &str,
+        user_content: &str,
+    ) -> Result<String, WatcherError> {
         let request = ChatRequest {
             model: self.config.model.clone(),
             messages: vec![
@@ -103,7 +123,10 @@ impl LlmClient {
             temperature: 0.3,
         };
 
-        let url = format!("{}/v1/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/v1/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
         let resp = self
             .http
             .post(&url)
@@ -137,14 +160,19 @@ impl LlmClient {
 
         if content.is_empty() {
             return Err(WatcherError::Network(
-                "LLM returned an empty response. The model may not support the request format.".to_string(),
+                "LLM returned an empty response. The model may not support the request format."
+                    .to_string(),
             ));
         }
 
         Ok(content)
     }
 
-    async fn generate_anthropic_summary(&self, system_prompt: &str, user_content: &str) -> Result<String, WatcherError> {
+    async fn generate_anthropic_summary(
+        &self,
+        system_prompt: &str,
+        user_content: &str,
+    ) -> Result<String, WatcherError> {
         let request = AnthropicRequest {
             model: self.config.model.clone(),
             system: system_prompt.to_string(),
@@ -179,10 +207,12 @@ impl LlmClient {
             )));
         }
 
-        let body: AnthropicResponse = resp
-            .json()
-            .await
-            .map_err(|e| WatcherError::Network(format!("Failed to parse Anthropic-compatible LLM response: {}", e)))?;
+        let body: AnthropicResponse = resp.json().await.map_err(|e| {
+            WatcherError::Network(format!(
+                "Failed to parse Anthropic-compatible LLM response: {}",
+                e
+            ))
+        })?;
 
         let content = body
             .content
@@ -196,7 +226,8 @@ impl LlmClient {
 
         if content.is_empty() {
             return Err(WatcherError::Network(
-                "LLM returned an empty response. The model may not support the request format.".to_string(),
+                "LLM returned an empty response. The model may not support the request format."
+                    .to_string(),
             ));
         }
 
@@ -207,11 +238,16 @@ impl LlmClient {
 pub fn validate_base_url(base_url: &str) -> Result<(), WatcherError> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err(WatcherError::Config("LLM base URL cannot be empty.".to_string()));
+        return Err(WatcherError::Config(
+            "LLM base URL cannot be empty.".to_string(),
+        ));
     }
 
     let lower = trimmed.to_lowercase();
-    if lower.ends_with("/v1") || lower.ends_with("/v1/chat/completions") || lower.ends_with("/v1/messages") {
+    if lower.ends_with("/v1")
+        || lower.ends_with("/v1/chat/completions")
+        || lower.ends_with("/v1/messages")
+    {
         return Err(WatcherError::Config(format!(
             "Invalid LLM base URL '{}': provide the API root only because Watcher appends the protocol endpoint automatically.",
             base_url
@@ -266,7 +302,10 @@ mod tests {
 
     #[test]
     fn test_detect_protocol_from_base_url() {
-        assert_eq!(detect_protocol("https://api.deepseek.com"), LlmProtocol::OpenAi);
+        assert_eq!(
+            detect_protocol("https://api.deepseek.com"),
+            LlmProtocol::OpenAi
+        );
         assert_eq!(
             detect_protocol("https://api.deepseek.com/anthropic"),
             LlmProtocol::Anthropic
