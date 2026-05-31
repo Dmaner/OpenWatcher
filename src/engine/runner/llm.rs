@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{LlmConfig, WatcherError};
 
+const DEFAULT_MAX_TOKENS: u32 = 8192;
+
 #[derive(Debug, Serialize)]
 struct ChatRequest {
     model: String,
@@ -43,6 +45,7 @@ struct ChoiceMessage {
 #[derive(Debug, Deserialize)]
 struct AnthropicResponse {
     content: Vec<AnthropicContentBlock>,
+    stop_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,7 +122,7 @@ impl LlmClient {
                     content: user_content.to_string(),
                 },
             ],
-            max_tokens: 2000,
+            max_tokens: DEFAULT_MAX_TOKENS,
             temperature: 0.3,
         };
 
@@ -139,33 +142,21 @@ impl LlmClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
             return Err(WatcherError::Network(format!(
-                "LLM API POST {} returned HTTP {}. This request used the OpenAI-compatible protocol. If you configured a Claude Code style provider, use the Anthropic base URL such as https://api.deepseek.com/anthropic.",
-                url, status
+                "LLM API POST {} returned HTTP {}. This request used the OpenAI-compatible protocol. Response preview: {}",
+                url,
+                status,
+                response_preview(&body)
             )));
         }
 
-        let body: ChatResponse = resp
-            .json()
+        let body = resp
+            .text()
             .await
-            .map_err(|e| WatcherError::Network(format!("Failed to parse LLM response: {}", e)))?;
+            .map_err(|e| WatcherError::Network(format!("Failed to read LLM response: {}", e)))?;
 
-        let content = body
-            .choices
-            .first()
-            .and_then(|c| c.message.content.as_deref())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-
-        if content.is_empty() {
-            return Err(WatcherError::Network(
-                "LLM returned an empty response. The model may not support the request format."
-                    .to_string(),
-            ));
-        }
-
-        Ok(content)
+        parse_openai_content(&body)
     }
 
     async fn generate_anthropic_summary(
@@ -180,7 +171,7 @@ impl LlmClient {
                 role: "user".to_string(),
                 content: user_content.to_string(),
             }],
-            max_tokens: 2000,
+            max_tokens: DEFAULT_MAX_TOKENS,
             temperature: 0.3,
         };
 
@@ -207,32 +198,72 @@ impl LlmClient {
             )));
         }
 
-        let body: AnthropicResponse = resp.json().await.map_err(|e| {
+        let body = resp.text().await.map_err(|e| {
             WatcherError::Network(format!(
-                "Failed to parse Anthropic-compatible LLM response: {}",
+                "Failed to read Anthropic-compatible LLM response: {}",
                 e
             ))
         })?;
 
-        let content = body
-            .content
-            .iter()
-            .filter(|block| block.block_type == "text")
-            .filter_map(|block| block.text.as_deref())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string();
-
-        if content.is_empty() {
-            return Err(WatcherError::Network(
-                "LLM returned an empty response. The model may not support the request format."
-                    .to_string(),
-            ));
-        }
-
-        Ok(content)
+        parse_anthropic_content(&body)
     }
+}
+
+fn parse_openai_content(body: &str) -> Result<String, WatcherError> {
+    let parsed: ChatResponse = serde_json::from_str(body).map_err(|e| {
+        WatcherError::Network(format!(
+            "Failed to parse OpenAI-compatible LLM response: {}. Response preview: {}",
+            e,
+            response_preview(body)
+        ))
+    })?;
+
+    let content = parsed
+        .choices
+        .first()
+        .and_then(|c| c.message.content.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if content.is_empty() {
+        return Err(WatcherError::Network(format!(
+            "LLM returned an empty text response from the OpenAI-compatible protocol. This usually means the provider returned no assistant text, a non-chat response shape, or a model/protocol mismatch. Response preview: {}",
+            response_preview(body)
+        )));
+    }
+
+    Ok(content)
+}
+
+fn parse_anthropic_content(body: &str) -> Result<String, WatcherError> {
+    let parsed: AnthropicResponse = serde_json::from_str(body).map_err(|e| {
+        WatcherError::Network(format!(
+            "Failed to parse Anthropic-compatible LLM response: {}. Response preview: {}",
+            e,
+            response_preview(body)
+        ))
+    })?;
+
+    let content = parsed
+        .content
+        .iter()
+        .filter(|block| block.block_type == "text")
+        .filter_map(|block| block.text.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+
+    if content.is_empty() {
+        return Err(WatcherError::Network(format!(
+            "LLM returned an empty text response from the Anthropic-compatible protocol. This usually means the provider returned no text blocks, only non-text blocks, or the configured model/protocol did not produce assistant text. stop_reason: {}. Response preview: {}",
+            parsed.stop_reason.as_deref().unwrap_or("[not provided]"),
+            response_preview(body)
+        )));
+    }
+
+    Ok(content)
 }
 
 pub fn validate_base_url(base_url: &str) -> Result<(), WatcherError> {
@@ -310,5 +341,27 @@ mod tests {
             detect_protocol("https://api.deepseek.com/anthropic"),
             LlmProtocol::Anthropic
         );
+    }
+
+    #[test]
+    fn test_parse_anthropic_empty_text_includes_response_preview() {
+        let err =
+            parse_anthropic_content(r#"{"content":[],"stop_reason":"end_turn"}"#).unwrap_err();
+
+        let message = err.to_string();
+        assert!(message.contains("empty text response"));
+        assert!(message.contains("Anthropic-compatible protocol"));
+        assert!(message.contains("stop_reason: end_turn"));
+        assert!(message.contains("Response preview"));
+    }
+
+    #[test]
+    fn test_parse_openai_empty_text_includes_response_preview() {
+        let err = parse_openai_content(r#"{"choices":[{"message":{"content":""}}]}"#).unwrap_err();
+
+        let message = err.to_string();
+        assert!(message.contains("empty text response"));
+        assert!(message.contains("OpenAI-compatible protocol"));
+        assert!(message.contains("Response preview"));
     }
 }

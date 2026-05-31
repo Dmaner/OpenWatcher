@@ -538,6 +538,15 @@ fn source_id_for(source_dir: &Path) -> String {
         .to_string()
 }
 
+fn project_log_label(project_path: &Path, project_config: &ProjectConfig) -> String {
+    let name = project_config.name.trim();
+    if name.is_empty() {
+        project_path.display().to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 fn setup_run_signal_handler(project_path: &Path) {
     let lock_path = project_path.join(".watcher.lock");
     #[cfg(unix)]
@@ -601,7 +610,10 @@ async fn run_normal(ctx: &RunContext<'_>) -> Result<ExitCode, WatcherError> {
     }
 
     log::info!("Starting watcher run.");
-    log::info!("  Project: {}", project_path.display());
+    log::info!(
+        "  Project: {}",
+        project_log_label(project_path, project_config)
+    );
     log::info!("  Date: {}", date_str);
     log::info!("  Mode: normal");
     log::info!("  Sources: {}", source_dirs.len());
@@ -852,7 +864,10 @@ async fn run_backfill(ctx: &RunContext<'_>, since_str: &str) -> Result<ExitCode,
     }
 
     log::info!("Starting watcher run.");
-    log::info!("  Project: {}", project_path.display());
+    log::info!(
+        "  Project: {}",
+        project_log_label(project_path, project_config)
+    );
     log::info!("  Mode: backfill from {}", since_str);
     log::info!("  Days: {}", days.len());
     log::info!("  Sources: {}", source_dirs.len());
@@ -1059,4 +1074,32 @@ fn global_config_llm() -> Result<watcher::models::LlmConfig, WatcherError> {
 
 async fn cmd_doctor(project_path: Option<&Path>) -> Result<ExitCode, WatcherError> {
     watcher::engine::doctor::run_doctor(project_path).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_project_log_label_prefers_project_name() {
+        let config = ProjectConfig {
+            name: "sgl-project-sglang".to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            project_log_label(Path::new("."), &config),
+            "sgl-project-sglang"
+        );
+    }
+
+    #[test]
+    fn test_project_log_label_falls_back_to_path() {
+        let config = ProjectConfig {
+            name: "  ".to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(project_log_label(Path::new("."), &config), ".");
+    }
 }
