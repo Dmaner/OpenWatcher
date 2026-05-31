@@ -3,4 +3,5 @@ pub mod data;
 pub mod engine;
 pub mod interface;
 pub mod lock;
+pub mod logging;
 pub mod models;

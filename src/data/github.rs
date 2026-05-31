@@ -134,7 +134,7 @@ impl GitHubClient {
                 .map_err(|e| WatcherError::Network(format!("Failed to fetch {}: {}", url, e)))?;
 
             let status = attempt.status();
-            println!("      page {}: HTTP {}", page, status);
+            log::info!("      page {}: HTTP {}", page, status);
 
             if status == StatusCode::NOT_MODIFIED {
                 return Ok((all_items, etag.map(String::from)));
@@ -162,7 +162,7 @@ impl GitHubClient {
                             GITHUB_SECONDARY_REST_POINTS_PER_MINUTE
                         )));
                     }
-                    println!(
+                    log::info!(
                         "      page {}: rate limited (HTTP {}); retrying after {} second(s).",
                         page,
                         status,
@@ -216,11 +216,11 @@ impl GitHubClient {
                 ))
             })?;
             let stop_after_page = should_stop_after_page(&items);
-            println!("      page {}: parsed {} item(s).", page, items.len());
+            log::info!("      page {}: parsed {} item(s).", page, items.len());
             all_items.extend(items);
 
             if stop_after_page {
-                println!(
+                log::info!(
                     "      stopping pagination after page {}; remaining items are older than the run window.",
                     page
                 );
@@ -232,7 +232,7 @@ impl GitHubClient {
                 if let Some(delay) =
                     primary_rate_limit_reset_delay(&link_headers, now_epoch_seconds())
                 {
-                    println!(
+                    log::info!(
                         "      primary rate limit exhausted after page {}; waiting {} second(s) before next page.",
                         page,
                         delay.as_secs()

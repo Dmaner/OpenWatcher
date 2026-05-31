@@ -75,6 +75,58 @@ mod tests {
         })
     }
 
+    #[test]
+    fn test_window_activity_filter_matches_issue_and_pr_activity() {
+        use chrono::{DateTime, Utc};
+        use watcher::engine::filter::{EventFilter, WindowActivityFilter};
+
+        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let filter = WindowActivityFilter::new(start, end);
+
+        let issue: watcher::models::GitHubIssue =
+            serde_json::from_value(mock_issue_json_with_created_at(
+                1,
+                "N_issue_today",
+                1,
+                "Opened today",
+                "2026-05-31T10:00:00Z",
+                "2026-05-31T11:00:00Z",
+                false,
+            ))
+            .unwrap();
+        let pr_shaped_issue: watcher::models::GitHubIssue =
+            serde_json::from_value(mock_issue_json_with_created_at(
+                2,
+                "N_pr_as_issue",
+                2,
+                "Actually a PR",
+                "2026-05-31T10:00:00Z",
+                "2026-05-31T11:00:00Z",
+                true,
+            ))
+            .unwrap();
+        let merged_pr: watcher::models::GitHubPullRequest =
+            serde_json::from_value(mock_pr_json_with_dates(
+                3,
+                "N_pr_merged_today",
+                3,
+                "Merged today",
+                "2026-05-20T10:00:00Z",
+                "2026-05-31T12:00:00Z",
+                Some("2026-05-31T12:00:00Z"),
+            ))
+            .unwrap();
+
+        assert!(filter.matches(&issue));
+        assert!(!filter.matches(&pr_shaped_issue));
+        assert!(filter.matches(&merged_pr));
+    }
+
     fn setup_project(dir: &TempDir) -> std::path::PathBuf {
         let proj = dir.path().join("proj");
         fs::create_dir_all(proj.join("sources")).unwrap();

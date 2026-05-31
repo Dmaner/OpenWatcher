@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::config::atomic_write;
 use crate::data::github::GitHubClient;
+use crate::engine::filter::{EventFilter, WindowActivityFilter};
 use crate::models::{GitHubIssue, GitHubPullRequest, NormalizedEvent, WatcherError};
 
 pub struct Collector {
@@ -37,29 +38,30 @@ impl Collector {
     ) -> Result<CollectionResult, WatcherError> {
         let since = window_start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-        println!("    - Requesting GitHub issues endpoint...");
+        log::info!("    - Requesting GitHub issues endpoint...");
         let (issues, new_issues_etag) = self
             .client
             .fetch_issues(owner, repo, &since, issues_etag)
             .await?;
-        println!("    - Issues response: {} raw item(s).", issues.len());
+        log::info!("    - Issues response: {} raw item(s).", issues.len());
 
-        println!("    - Requesting GitHub pull requests endpoint...");
+        log::info!("    - Requesting GitHub pull requests endpoint...");
         let (prs, new_pulls_etag) = self
             .client
             .fetch_pull_requests(owner, repo, window_start, pulls_etag)
             .await?;
-        println!("    - Pull requests response: {} raw item(s).", prs.len());
+        log::info!("    - Pull requests response: {} raw item(s).", prs.len());
+
+        let activity_filter = WindowActivityFilter::new(window_start, window_end);
 
         let filtered_issues: Vec<GitHubIssue> = issues
             .into_iter()
-            .filter(|i| i.pull_request.is_none())
-            .filter(|i| opened_in_window(&i.created_at, window_start, window_end))
+            .filter(|issue| activity_filter.matches(issue))
             .collect();
 
         let filtered_prs: Vec<GitHubPullRequest> = prs
             .into_iter()
-            .filter(|pr| pr_opened_or_merged_in_window(pr, window_start, window_end))
+            .filter(|pr| activity_filter.matches(pr))
             .collect();
 
         let issue_events: Vec<NormalizedEvent> = filtered_issues
@@ -73,7 +75,7 @@ impl Collector {
         let mut events = issue_events;
         events.extend(pr_events);
 
-        println!(
+        log::info!(
             "    - Window filter complete: {} issue(s), {} pull request(s), {} normalized event(s).",
             filtered_issues.len(),
             filtered_prs.len(),
@@ -191,36 +193,6 @@ impl Collector {
 
         Ok(())
     }
-}
-
-fn in_window(updated_at: &str, window_start: DateTime<Utc>, window_end: DateTime<Utc>) -> bool {
-    if let Ok(updated) = chrono::DateTime::parse_from_rfc3339(updated_at) {
-        let updated_utc = updated.with_timezone(&Utc);
-        updated_utc >= window_start && updated_utc < window_end
-    } else {
-        false
-    }
-}
-
-fn opened_in_window(
-    created_at: &str,
-    window_start: DateTime<Utc>,
-    window_end: DateTime<Utc>,
-) -> bool {
-    in_window(created_at, window_start, window_end)
-}
-
-fn pr_opened_or_merged_in_window(
-    pr: &GitHubPullRequest,
-    window_start: DateTime<Utc>,
-    window_end: DateTime<Utc>,
-) -> bool {
-    opened_in_window(&pr.created_at, window_start, window_end)
-        || pr
-            .merged_at
-            .as_deref()
-            .map(|merged_at| in_window(merged_at, window_start, window_end))
-            .unwrap_or(false)
 }
 
 fn read_existing_node_ids(path: &Path) -> HashSet<String> {

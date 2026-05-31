@@ -12,15 +12,15 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
     let config_path = global_config_path();
     match read_global_config() {
         Ok(config) => {
-            println!("[OK] Global config: {}", config_path.display());
+            log::info!("[OK] Global config: {}", config_path.display());
 
             let has_env_token = std::env::var("WATCHER_GITHUB_TOKEN").is_ok();
             let has_file_token = config.github_token.is_some();
 
             if has_env_token {
-                println!("  GitHub token: [set via WATCHER_GITHUB_TOKEN env var]");
+                log::info!("  GitHub token: [set via WATCHER_GITHUB_TOKEN env var]");
             } else if has_file_token {
-                println!("  GitHub token: [set]");
+                log::info!("  GitHub token: [set]");
             } else {
                 issues.push("GitHub token not configured. Run 'watcher config set github-token <token>' or set WATCHER_GITHUB_TOKEN env var.".to_string());
             }
@@ -33,9 +33,11 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
                     } else {
                         "[set]"
                     };
-                    println!(
+                    log::info!(
                         "  LLM: configured (provider: {}, model: {}, api_key: {})",
-                        llm.provider, llm.model, key_status
+                        llm.provider,
+                        llm.model,
+                        key_status
                     );
                 }
                 None => {
@@ -47,7 +49,7 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
             if config_path.exists() {
                 issues.push(format!("Global config parse error: {}", e));
             } else {
-                println!(
+                log::info!(
                     "[INFO] Global config not found at {}. Run 'watcher config set' to create it.",
                     config_path.display()
                 );
@@ -59,9 +61,9 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
         let watcher_toml = proj_path.join("watcher.toml");
         match read_project_config(proj_path) {
             Ok(config) => {
-                println!("[OK] Project config: {}", watcher_toml.display());
-                println!("  Name: {}", config.name);
-                println!("  Timezone: {}", config.timezone);
+                log::info!("[OK] Project config: {}", watcher_toml.display());
+                log::info!("  Name: {}", config.name);
+                log::info!("  Timezone: {}", config.timezone);
 
                 let sources_dir = proj_path.join("sources");
                 if sources_dir.exists() {
@@ -97,7 +99,7 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
                                             .await
                                         {
                                             Ok(resp) if resp.status().is_success() => {
-                                                println!("  Source {}: accessible", source_id);
+                                                log::info!("  Source {}: accessible", source_id);
                                             }
                                             Ok(resp) => {
                                                 warnings.push(format!(
@@ -126,12 +128,14 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
                             .push("Cannot check sources: no GitHub token configured.".to_string());
                     }
                 } else {
-                    println!("  Sources: none configured");
+                    log::info!("  Sources: none configured");
                 }
 
                 // Check sources/ writability
                 match fs::create_dir_all(&sources_dir) {
-                    Ok(_) => println!("[OK] Sources directory writable: {}", sources_dir.display()),
+                    Ok(_) => {
+                        log::info!("[OK] Sources directory writable: {}", sources_dir.display())
+                    }
                     Err(_) => issues.push(format!(
                         "Sources directory not writable: {}",
                         sources_dir.display()
@@ -141,7 +145,9 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
                 // Check reports/ writability
                 let reports_dir = proj_path.join("reports");
                 match fs::create_dir_all(&reports_dir) {
-                    Ok(_) => println!("[OK] Reports directory writable: {}", reports_dir.display()),
+                    Ok(_) => {
+                        log::info!("[OK] Reports directory writable: {}", reports_dir.display())
+                    }
                     Err(_) => issues.push(format!(
                         "Reports directory not writable: {}",
                         reports_dir.display()
@@ -155,22 +161,22 @@ pub async fn run_doctor(project_path: Option<&Path>) -> Result<ExitCode, Watcher
     }
 
     for w in &warnings {
-        println!("[WARN] {}", w);
+        log::warn!("[WARN] {}", w);
     }
 
     if !issues.is_empty() {
         for issue in &issues {
-            println!("[FAIL] {}", issue);
+            log::error!("[FAIL] {}", issue);
         }
         Ok(ExitCode::ConfigError)
     } else {
         if !warnings.is_empty() {
-            println!(
+            log::info!(
                 "\nDoctor found {} warning(s) but no blocking issues.",
                 warnings.len()
             );
         } else {
-            println!("\nAll checks passed.");
+            log::info!("\nAll checks passed.");
         }
         Ok(ExitCode::Success)
     }

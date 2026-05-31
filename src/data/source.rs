@@ -30,21 +30,21 @@ pub fn add_source(project_path: &Path, github_url: &str) -> Result<(), WatcherEr
     };
 
     write_source_config(&source_dir, &config)?;
-    println!("Added source: {} ({})", source_id, config.url);
+    log::info!("Added source: {} ({})", source_id, config.url);
     Ok(())
 }
 
 pub fn list_sources(project_path: &Path) -> Result<(), WatcherError> {
     let sources_dir = project_path.join("sources");
     if !sources_dir.exists() {
-        println!("No sources configured.");
+        log::info!("No sources configured.");
         return Ok(());
     }
 
     let entries = fs::read_dir(&sources_dir)
         .map_err(|e| WatcherError::Config(format!("Failed to read sources directory: {}", e)))?;
 
-    println!("Sources:");
+    log::info!("Sources:");
     for entry in entries {
         let entry =
             entry.map_err(|e| WatcherError::Config(format!("Failed to read dir entry: {}", e)))?;
@@ -62,10 +62,10 @@ pub fn list_sources(project_path: &Path) -> Result<(), WatcherError> {
                     } else {
                         "not yet run"
                     };
-                    println!("  {} - {} ({})", source_id, config.url, status);
+                    log::info!("  {} - {} ({})", source_id, config.url, status);
                 }
                 Err(_) => {
-                    println!("  {} - [invalid config]", source_id);
+                    log::info!("  {} - [invalid config]", source_id);
                 }
             }
         }
@@ -88,7 +88,7 @@ pub fn remove_source(
     }
 
     if !confirm {
-        println!(
+        log::info!(
             "This will remove source '{}' and all its data. Use --yes to confirm.",
             source_id
         );
@@ -97,6 +97,6 @@ pub fn remove_source(
 
     fs::remove_dir_all(&source_dir)
         .map_err(|e| WatcherError::Config(format!("Failed to remove source directory: {}", e)))?;
-    println!("Removed source: {}", source_id);
+    log::info!("Removed source: {}", source_id);
     Ok(())
 }

@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::config::atomic_write;
-use crate::engine::llm::LlmClient;
+use crate::engine::runner::TextGenerationRunner;
 use crate::models::{NormalizedEvent, WatcherError};
 
 pub fn build_system_prompt(topics: &[String]) -> String {
@@ -111,13 +111,13 @@ pub fn build_user_content_simple(events: &[NormalizedEvent]) -> String {
 pub async fn generate_report(
     project_path: &Path,
     date_str: &str,
-    llm_client: &LlmClient,
+    runner: &dyn TextGenerationRunner,
     topics: &[String],
     events: &[NormalizedEvent],
 ) -> Result<(), WatcherError> {
     let user_content = build_user_content(events);
     let system_prompt = build_system_prompt(topics);
-    let summary = llm_client
+    let summary = runner
         .generate_summary(&system_prompt, &user_content)
         .await?;
 
@@ -134,12 +134,12 @@ pub async fn write_backfill_report(
     date_str: &str,
     run_id: &str,
     events: &[NormalizedEvent],
-    llm_client: &LlmClient,
+    runner: &dyn TextGenerationRunner,
     topics: &[String],
 ) -> Result<(), WatcherError> {
     let user_content = build_user_content(events);
     let system_prompt = build_system_prompt(topics);
-    let summary = llm_client
+    let summary = runner
         .generate_summary(&system_prompt, &user_content)
         .await?;
 

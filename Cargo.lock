@@ -1939,6 +1939,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "libc",
+ "log",
  "predicates",
  "reqwest",
  "serde",
