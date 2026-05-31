@@ -9,12 +9,22 @@ mod tests {
     fn test_init_creates_project_structure() {
         let dir = TempDir::new().unwrap();
         let project_path = dir.path().join("myproject");
+        let home = dir.path().join("home");
 
         let mut cmd = Command::cargo_bin("watcher").unwrap();
-        cmd.arg("init")
-            .arg(project_path.display().to_string())
+        cmd.current_dir(dir.path())
+            .arg("init")
+            .arg("myproject")
+            .env("HOME", &home)
             .assert()
-            .success();
+            .success()
+            .stdout(predicate::str::contains("cd myproject"))
+            .stdout(predicate::str::contains(
+                "watcher config set github-token <token>",
+            ))
+            .stdout(predicate::str::contains("watcher source add <github-url>"))
+            .stdout(predicate::str::contains("watcher run"))
+            .stdout(predicate::str::contains("watcher run myproject").not());
 
         assert!(project_path.exists());
         assert!(project_path.join("watcher.toml").exists());
@@ -31,6 +41,41 @@ mod tests {
         let config_content = fs::read_to_string(project_path.join("watcher.toml")).unwrap();
         assert!(config_content.contains("myproject"));
         assert!(config_content.contains("schema_version"));
+    }
+
+    #[test]
+    fn test_init_omits_token_step_when_global_token_exists() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".watcher")).unwrap();
+        fs::write(
+            home.join(".watcher/config.toml"),
+            r#"github_token = "already-configured"
+"#,
+        )
+        .unwrap();
+        let project_path = dir.path().join("sglang-omni");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        let output = cmd
+            .current_dir(dir.path())
+            .arg("init")
+            .arg("sglang-omni")
+            .env("HOME", &home)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let stdout = String::from_utf8(output).unwrap();
+
+        assert!(stdout.contains("Initialized watcher project 'sglang-omni'"));
+        assert!(project_path.exists());
+        assert!(stdout.contains("cd sglang-omni"));
+        assert!(!stdout.contains("watcher config set github-token <token>"));
+        assert!(stdout.contains("watcher source add <github-url>"));
+        assert!(stdout.contains("watcher run"));
+        assert!(!stdout.contains("watcher run sglang-omni"));
     }
 
     #[test]

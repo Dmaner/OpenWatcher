@@ -107,10 +107,34 @@ fn cmd_init(name: &str) -> Result<ExitCode, WatcherError> {
     log::info!("  {}/reports/", name);
     log::info!("  {}/templates/", name);
     log::info!("\nNext steps:");
-    log::info!("  watcher config set github-token <token>");
+    log::info!("  cd {}", shell_word(name));
+    if !github_token_available() {
+        log::info!("  watcher config set github-token <token>");
+    }
     log::info!("  watcher source add <github-url>");
-    log::info!("  watcher run {}", name);
+    log::info!("  watcher run");
     Ok(ExitCode::Success)
+}
+
+fn github_token_available() -> bool {
+    std::env::var("WATCHER_GITHUB_TOKEN")
+        .ok()
+        .is_some_and(|token| !token.trim().is_empty())
+        || read_global_config()
+            .ok()
+            .and_then(|config| config.github_token)
+            .is_some_and(|token| !token.trim().is_empty())
+}
+
+fn shell_word(value: &str) -> String {
+    if value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-'))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value)
+    }
 }
 
 async fn cmd_config(action: ConfigAction) -> Result<ExitCode, WatcherError> {
