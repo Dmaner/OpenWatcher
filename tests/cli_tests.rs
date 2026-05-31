@@ -127,6 +127,19 @@ mod tests {
     }
 
     #[test]
+    fn test_top_level_help_lists_all_commands() {
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("--help")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("init"))
+            .stdout(predicate::str::contains("config"))
+            .stdout(predicate::str::contains("source"))
+            .stdout(predicate::str::contains("run"))
+            .stdout(predicate::str::contains("doctor"));
+    }
+
+    #[test]
     fn test_run_fails_outside_project() {
         let dir = TempDir::new().unwrap();
         let mut cmd = Command::cargo_bin("watcher").unwrap();
@@ -141,6 +154,17 @@ mod tests {
             .assert()
             .success()
             .stdout(predicate::str::contains("--reset-today"));
+    }
+
+    #[test]
+    fn test_run_help_includes_time() {
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("run")
+            .arg("--help")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("--time <DURATION>"))
+            .stdout(predicate::str::contains("2d"));
     }
 
     #[test]
@@ -182,6 +206,76 @@ mod tests {
             .stderr(predicate::str::contains(
                 "--reset-today cannot be combined with --since",
             ));
+    }
+
+    #[test]
+    fn test_run_rejects_time_with_since() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("run")
+            .arg("--time")
+            .arg("2d")
+            .arg("--since")
+            .arg("2026-05-01")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "--time cannot be combined with --since",
+            ));
+    }
+
+    #[test]
+    fn test_run_rejects_time_with_reset_today() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("run")
+            .arg("--time")
+            .arg("2d")
+            .arg("--reset-today")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "--time cannot be combined with --reset-today",
+            ));
+    }
+
+    #[test]
+    fn test_run_rejects_invalid_time_duration() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("run")
+            .arg("--time")
+            .arg("2x")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Invalid --time value"));
     }
 
     #[test]

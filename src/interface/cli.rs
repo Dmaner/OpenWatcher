@@ -42,6 +42,10 @@ pub enum Command {
         #[arg(long)]
         since: Option<String>,
 
+        /// Collect a relative time range ending now (examples: 30m, 12h, 2d, 1w)
+        #[arg(long, value_name = "DURATION")]
+        time: Option<String>,
+
         /// Clear today's local data and reset cursors to today's start before running
         #[arg(long)]
         reset_today: bool,

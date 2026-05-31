@@ -42,9 +42,19 @@ async fn run_command(cli: Cli) -> Result<ExitCode, WatcherError> {
         Command::Run {
             project_path,
             since,
+            time,
             reset_today,
             zh,
-        } => cmd_run(&project_path, since.as_deref(), reset_today, zh).await,
+        } => {
+            cmd_run(
+                &project_path,
+                since.as_deref(),
+                time.as_deref(),
+                reset_today,
+                zh,
+            )
+            .await
+        }
         Command::Doctor { project_path } => cmd_doctor(project_path.as_deref()).await,
     }
 }
@@ -362,6 +372,7 @@ fn prompt(label: &str) -> Result<String, WatcherError> {
 async fn cmd_run(
     project_path: &Path,
     since: Option<&str>,
+    time: Option<&str>,
     reset_today: bool,
     include_zh: bool,
 ) -> Result<ExitCode, WatcherError> {
@@ -376,6 +387,16 @@ async fn cmd_run(
             "--reset-today cannot be combined with --since. Use normal 'watcher run --reset-today' to rebuild today's data.".to_string(),
         ));
     }
+    if time.is_some() && since.is_some() {
+        return Err(WatcherError::Usage(
+            "--time cannot be combined with --since. Use one time range selector.".to_string(),
+        ));
+    }
+    if time.is_some() && reset_today {
+        return Err(WatcherError::Usage(
+            "--time cannot be combined with --reset-today. Use one reset/range mode.".to_string(),
+        ));
+    }
 
     let _lock = LockFile::acquire(project_path)?;
     setup_run_signal_handler(project_path);
@@ -385,6 +406,19 @@ async fn cmd_run(
     let run_started_at = Utc::now();
     let run_id = uuid::Uuid::new_v4().to_string();
     let is_backfill = since.is_some();
+    let custom_time_window = time
+        .map(|value| {
+            watcher::data::timewindow::parse_relative_duration(value)
+                .and_then(|duration| {
+                    watcher::data::timewindow::custom_time_window(duration, run_started_at)
+                })
+                .map(|(start, end)| CustomTimeWindow {
+                    label: value.to_string(),
+                    start,
+                    end,
+                })
+        })
+        .transpose()?;
 
     let global_config = read_global_config()?;
 
@@ -426,6 +460,7 @@ async fn cmd_run(
         run_id: &run_id,
         llm_configured,
         report_options: ReportOptions { include_zh },
+        custom_time_window,
     };
 
     if is_backfill {
@@ -608,6 +643,13 @@ struct RunContext<'a> {
     run_id: &'a str,
     llm_configured: bool,
     report_options: ReportOptions,
+    custom_time_window: Option<CustomTimeWindow>,
+}
+
+struct CustomTimeWindow {
+    label: String,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
 }
 
 async fn run_normal(ctx: &RunContext<'_>) -> Result<ExitCode, WatcherError> {
@@ -620,6 +662,7 @@ async fn run_normal(ctx: &RunContext<'_>) -> Result<ExitCode, WatcherError> {
     let run_id = ctx.run_id;
     let llm_configured = ctx.llm_configured;
     let report_options = ctx.report_options;
+    let custom_time_window = ctx.custom_time_window.as_ref();
 
     let mut overall_collection_success = true;
     let mut auth_error_occurred = false;
@@ -639,7 +682,11 @@ async fn run_normal(ctx: &RunContext<'_>) -> Result<ExitCode, WatcherError> {
         project_log_label(project_path, project_config)
     );
     log::info!("  Date: {}", date_str);
-    log::info!("  Mode: normal");
+    if let Some(window) = custom_time_window {
+        log::info!("  Mode: normal (--time {})", window.label);
+    } else {
+        log::info!("  Mode: normal");
+    }
     log::info!("  Sources: {}", source_dirs.len());
     if llm_configured {
         log::info!("  LLM: configured; report generation enabled.");
@@ -673,20 +720,29 @@ async fn run_normal(ctx: &RunContext<'_>) -> Result<ExitCode, WatcherError> {
         );
 
         let source_state = read_source_state(source_dir)?;
-        let (window_start, window_end, mode) = match &source_state {
-            None => {
-                let (start, end) = watcher::data::timewindow::bootstrap_window(tz, run_started_at)?;
-                (start, end, "bootstrap")
-            }
-            Some(state) => {
-                let last = chrono::DateTime::parse_from_rfc3339(&state.last_successful_run_at)
-                    .map_err(|e| {
-                        WatcherError::Config(format!("Failed to parse cursor timestamp: {}", e))
-                    })?
-                    .with_timezone(&Utc);
-                let (start, end) =
-                    watcher::data::timewindow::incremental_window(last, run_started_at)?;
-                (start, end, "incremental")
+        let (window_start, window_end, mode) = if let Some(window) = custom_time_window {
+            (
+                window.start,
+                window.end,
+                format!("custom --time {}", window.label),
+            )
+        } else {
+            match &source_state {
+                None => {
+                    let (start, end) =
+                        watcher::data::timewindow::bootstrap_window(tz, run_started_at)?;
+                    (start, end, "bootstrap".to_string())
+                }
+                Some(state) => {
+                    let last = chrono::DateTime::parse_from_rfc3339(&state.last_successful_run_at)
+                        .map_err(|e| {
+                            WatcherError::Config(format!("Failed to parse cursor timestamp: {}", e))
+                        })?
+                        .with_timezone(&Utc);
+                    let (start, end) =
+                        watcher::data::timewindow::incremental_window(last, run_started_at)?;
+                    (start, end, "incremental".to_string())
+                }
             }
         };
         log::info!("  - Window: {} to {} ({})", window_start, window_end, mode);

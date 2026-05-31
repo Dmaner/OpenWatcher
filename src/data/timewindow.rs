@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
 
 use crate::models::WatcherError;
@@ -45,6 +45,16 @@ pub fn incremental_window(
         ));
     }
     Ok((last_successful_run_at, run_started_at))
+}
+
+pub fn custom_time_window(
+    duration: Duration,
+    run_started_at: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), WatcherError> {
+    let start = run_started_at.checked_sub_signed(duration).ok_or_else(|| {
+        WatcherError::Usage("The --time duration is too large to compute safely.".to_string())
+    })?;
+    Ok((start, run_started_at))
 }
 
 pub fn backfill_days(
@@ -115,6 +125,36 @@ pub fn parse_date(date_str: &str) -> Result<NaiveDate, WatcherError> {
             date_str
         ))
     })
+}
+
+pub fn parse_relative_duration(value: &str) -> Result<Duration, WatcherError> {
+    let trimmed = value.trim();
+    if trimmed.len() < 2 {
+        return Err(invalid_relative_duration(value));
+    }
+
+    let (amount, unit) = trimmed.split_at(trimmed.len() - 1);
+    let amount: i64 = amount
+        .parse()
+        .map_err(|_| invalid_relative_duration(value))?;
+    if amount <= 0 {
+        return Err(invalid_relative_duration(value));
+    }
+
+    match unit {
+        "m" => Ok(Duration::minutes(amount)),
+        "h" => Ok(Duration::hours(amount)),
+        "d" => Ok(Duration::days(amount)),
+        "w" => Ok(Duration::weeks(amount)),
+        _ => Err(invalid_relative_duration(value)),
+    }
+}
+
+fn invalid_relative_duration(value: &str) -> WatcherError {
+    WatcherError::Usage(format!(
+        "Invalid --time value: '{}'. Use a positive duration like 30m, 12h, 2d, or 1w.",
+        value
+    ))
 }
 
 pub fn format_iso8601(dt: DateTime<Utc>) -> String {
@@ -188,5 +228,41 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert!(incremental_window(cursor, after).is_ok());
+    }
+
+    #[test]
+    fn test_parse_relative_duration_accepts_supported_units() {
+        assert_eq!(
+            parse_relative_duration("30m").unwrap(),
+            Duration::minutes(30)
+        );
+        assert_eq!(parse_relative_duration("12h").unwrap(), Duration::hours(12));
+        assert_eq!(parse_relative_duration("2d").unwrap(), Duration::days(2));
+        assert_eq!(parse_relative_duration("1w").unwrap(), Duration::weeks(1));
+    }
+
+    #[test]
+    fn test_parse_relative_duration_rejects_invalid_values() {
+        assert!(parse_relative_duration("0d").is_err());
+        assert!(parse_relative_duration("-1d").is_err());
+        assert!(parse_relative_duration("2x").is_err());
+        assert!(parse_relative_duration("d").is_err());
+        assert!(parse_relative_duration("").is_err());
+    }
+
+    #[test]
+    fn test_custom_time_window_uses_duration_before_run_start() {
+        let run_time = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (start, end) = custom_time_window(Duration::days(2), run_time).unwrap();
+
+        assert_eq!(
+            start,
+            DateTime::parse_from_rfc3339("2026-05-30T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(end, run_time);
     }
 }
