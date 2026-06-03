@@ -4,13 +4,14 @@ use chrono_tz::Tz;
 use crate::models::WatcherError;
 
 pub fn resolve_timezone(tz_name: &str) -> Result<Tz, WatcherError> {
-    let lower = tz_name.to_lowercase();
+    let trimmed = tz_name.trim();
+    let lower = trimmed.to_lowercase();
     let iana_name = match lower.as_str() {
         "beijing" | "china" | "cst" => "Asia/Shanghai",
         "us eastern" | "eastern" | "est" => "US/Eastern",
         "us pacific" | "pacific" | "pst" => "US/Pacific",
         "utc" | "gmt" => "UTC",
-        other => other,
+        _ => trimmed,
     };
     iana_name
         .parse::<Tz>()
@@ -203,6 +204,18 @@ mod tests {
     fn test_resolve_timezone_utc() {
         let tz = resolve_timezone("UTC").unwrap();
         assert_eq!(tz, Tz::UTC);
+    }
+
+    #[test]
+    fn test_resolve_timezone_accepts_iana_name() {
+        let tz = resolve_timezone("Asia/Shanghai").unwrap();
+        assert_eq!(tz, Tz::Asia__Shanghai);
+    }
+
+    #[test]
+    fn test_resolve_timezone_accepts_alias() {
+        let tz = resolve_timezone("china").unwrap();
+        assert_eq!(tz, Tz::Asia__Shanghai);
     }
 
     #[test]
