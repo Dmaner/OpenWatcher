@@ -42,6 +42,15 @@ mod tests {
         issue
     }
 
+    fn mock_issue_comment(login: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": 1,
+            "node_id": format!("comment_{}", login),
+            "body": "secret comment body that must not be stored",
+            "user": { "login": login }
+        })
+    }
+
     fn mock_pr_json(
         id: u64,
         node_id: &str,
@@ -72,6 +81,28 @@ mod tests {
             "updated_at": updated_at,
             "merged_at": merged_at,
             "html_url": format!("https://github.com/test/repo/pull/{}", number),
+        })
+    }
+
+    fn mock_pr_review(login: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": 10,
+            "node_id": format!("review_{}", login),
+            "body": "secret review body that must not be stored",
+            "state": "APPROVED",
+            "user": { "login": login }
+        })
+    }
+
+    fn mock_pr_file(filename: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sha": "abc",
+            "filename": filename,
+            "status": "modified",
+            "additions": 12,
+            "deletions": 3,
+            "changes": 15,
+            "patch": "@@ secret diff patch that must not be stored"
         })
     }
 
@@ -546,5 +577,119 @@ repo = "repo"
             .map(|pr| pr.node_id.as_str())
             .collect();
         assert_eq!(pr_node_ids, vec!["N_pr_opened_today", "N_pr_merged_today"]);
+    }
+
+    #[tokio::test]
+    async fn test_collection_enriches_metadata_without_bodies_or_patches() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let _proj = setup_project(&dir);
+
+        let updated = "2026-05-31T10:00:00Z";
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![mock_issue_json(
+                    1,
+                    "N_issue_1",
+                    1,
+                    "Important issue",
+                    updated,
+                    false,
+                )]),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![mock_pr_json(
+                100,
+                "N_pr_100",
+                100,
+                "Runtime PR",
+                updated,
+            )]))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues/1/comments"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(vec![mock_issue_comment("issue-commenter")]),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues/100/comments"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![mock_issue_comment("pr-commenter")]),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/100/reviews"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![mock_pr_review("reviewer")]),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/100/files"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![mock_pr_file("src/runtime/core.rs")]),
+            )
+            .mount(&server)
+            .await;
+
+        let client = watcher::data::github::GitHubClient::with_base_url(
+            "test-token".to_string(),
+            server.uri(),
+        )
+        .unwrap();
+        let collector = watcher::engine::collector::Collector::new(client);
+
+        use chrono::{DateTime, Utc};
+        let start = DateTime::parse_from_rfc3339("2026-05-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-05-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let result = collector
+            .collect("test", "repo", start, end, None, None)
+            .await
+            .unwrap();
+
+        let issue = result
+            .events
+            .iter()
+            .find(|event| event.event_type == "issue")
+            .unwrap();
+        assert_eq!(issue.signal.participant_count, 1);
+        assert_eq!(issue.signal.participants, vec!["issue-commenter"]);
+
+        let pr = result
+            .events
+            .iter()
+            .find(|event| event.event_type == "pull_request")
+            .unwrap();
+        assert_eq!(pr.signal.participant_count, 2);
+        assert_eq!(pr.signal.changed_files_count, 1);
+        assert_eq!(pr.signal.changed_files, vec!["src/runtime/core.rs"]);
+        assert_eq!(pr.signal.additions, 12);
+        assert_eq!(pr.signal.deletions, 3);
+        assert_eq!(pr.signal.review_count, 1);
+
+        let serialized_events = serde_json::to_string(&result.events).unwrap();
+        assert!(!serialized_events.contains("secret comment body"));
+        assert!(!serialized_events.contains("secret review body"));
+        assert!(!serialized_events.contains("secret diff patch"));
     }
 }

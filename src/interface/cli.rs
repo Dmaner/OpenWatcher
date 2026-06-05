@@ -53,6 +53,14 @@ pub enum Command {
         /// Append a Chinese translation to the generated report
         #[arg(long)]
         zh: bool,
+
+        /// Notify the generated report through a provider (currently: feishu)
+        #[arg(long, value_name = "PROVIDER")]
+        noti: Option<String>,
+
+        /// Keep the process running and execute normal runs on a cron schedule
+        #[arg(long, value_name = "EXPR")]
+        cron: Option<String>,
     },
 
     /// Validate configuration and connectivity
@@ -91,6 +99,15 @@ pub enum ConfigTarget {
         api_key: String,
         #[arg(long)]
         model: String,
+    },
+    /// Set Feishu notification configuration
+    Feishu {
+        #[arg(long)]
+        chat_id: Option<String>,
+        #[arg(long)]
+        user_id: Option<String>,
+        #[arg(long = "as", default_value = "bot")]
+        as_identity: String,
     },
 }
 

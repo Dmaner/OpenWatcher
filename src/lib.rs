@@ -5,3 +5,4 @@ pub mod interface;
 pub mod lock;
 pub mod logging;
 pub mod models;
+pub mod notification;

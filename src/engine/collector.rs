@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use futures::{stream, StreamExt};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
@@ -7,7 +8,13 @@ use std::path::Path;
 use crate::config::atomic_write;
 use crate::data::github::GitHubClient;
 use crate::engine::filter::{EventFilter, WindowActivityFilter};
-use crate::models::{GitHubIssue, GitHubPullRequest, NormalizedEvent, WatcherError};
+use crate::models::{
+    EventSignalMetadata, GitHubIssue, GitHubPullRequest, GitHubPullRequestFile, NormalizedEvent,
+    WatcherError,
+};
+
+const METADATA_ENRICHMENT_CONCURRENCY: usize = 4;
+const MAX_METADATA_ENRICHED_EVENTS: usize = 80;
 
 pub struct Collector {
     client: GitHubClient,
@@ -64,13 +71,21 @@ impl Collector {
             .filter(|pr| activity_filter.matches(pr))
             .collect();
 
-        let issue_events: Vec<NormalizedEvent> = filtered_issues
-            .iter()
-            .map(NormalizedEvent::from_issue)
-            .collect();
+        let (issue_enrichment_limit, pr_enrichment_limit) =
+            metadata_enrichment_budgets(filtered_issues.len(), filtered_prs.len());
+        log_metadata_budget(
+            filtered_issues.len(),
+            filtered_prs.len(),
+            issue_enrichment_limit,
+            pr_enrichment_limit,
+        );
 
-        let pr_events: Vec<NormalizedEvent> =
-            filtered_prs.iter().map(NormalizedEvent::from_pr).collect();
+        let issue_events = self
+            .enriched_issue_events(owner, repo, &filtered_issues, issue_enrichment_limit)
+            .await;
+        let pr_events = self
+            .enriched_pr_events(owner, repo, &filtered_prs, pr_enrichment_limit)
+            .await;
 
         let mut events = issue_events;
         events.extend(pr_events);
@@ -89,6 +104,148 @@ impl Collector {
             raw_issues: filtered_issues,
             raw_prs: filtered_prs,
         })
+    }
+
+    /// Enriches issue events with non-body participant counts used for importance ranking.
+    async fn enriched_issue_events(
+        &self,
+        owner: &str,
+        repo: &str,
+        issues: &[GitHubIssue],
+        enrichment_limit: usize,
+    ) -> Vec<NormalizedEvent> {
+        let mut enriched = stream::iter(issues.iter().take(enrichment_limit).enumerate())
+            .map(|(idx, issue)| async move {
+                let mut event = NormalizedEvent::from_issue(issue);
+                event.signal = self
+                    .issue_signal_metadata(owner, repo, issue)
+                    .await
+                    .unwrap_or_else(|e| {
+                        log::warn!(
+                            "    - Metadata enrichment skipped for issue #{}: {}",
+                            issue.number,
+                            e
+                        );
+                        issue_author_only_signal(issue)
+                    });
+                (idx, event)
+            })
+            .buffer_unordered(METADATA_ENRICHMENT_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        enriched.sort_by_key(|(idx, _)| *idx);
+
+        let mut events: Vec<NormalizedEvent> =
+            enriched.into_iter().map(|(_, event)| event).collect();
+        events.extend(issues.iter().skip(enrichment_limit).map(|issue| {
+            let mut event = NormalizedEvent::from_issue(issue);
+            event.signal = issue_author_only_signal(issue);
+            event
+        }));
+        events
+    }
+
+    /// Enriches PR events with participant and file-scope metadata, excluding diffs and bodies.
+    async fn enriched_pr_events(
+        &self,
+        owner: &str,
+        repo: &str,
+        prs: &[GitHubPullRequest],
+        enrichment_limit: usize,
+    ) -> Vec<NormalizedEvent> {
+        let mut enriched = stream::iter(prs.iter().take(enrichment_limit).enumerate())
+            .map(|(idx, pr)| async move {
+                let mut event = NormalizedEvent::from_pr(pr);
+                event.signal = self
+                    .pull_request_signal_metadata(owner, repo, pr)
+                    .await
+                    .unwrap_or_else(|e| {
+                        log::warn!(
+                            "    - Metadata enrichment skipped for pull request #{}: {}",
+                            pr.number,
+                            e
+                        );
+                        pr_author_only_signal(pr)
+                    });
+                (idx, event)
+            })
+            .buffer_unordered(METADATA_ENRICHMENT_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        enriched.sort_by_key(|(idx, _)| *idx);
+
+        let mut events: Vec<NormalizedEvent> =
+            enriched.into_iter().map(|(_, event)| event).collect();
+        events.extend(prs.iter().skip(enrichment_limit).map(|pr| {
+            let mut event = NormalizedEvent::from_pr(pr);
+            event.signal = pr_author_only_signal(pr);
+            event
+        }));
+        events
+    }
+
+    /// Fetches issue comment metadata without reading or storing comment bodies.
+    async fn issue_signal_metadata(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue: &GitHubIssue,
+    ) -> Result<EventSignalMetadata, WatcherError> {
+        let comments = self
+            .client
+            .fetch_issue_comments(owner, repo, issue.number)
+            .await?;
+        let mut participants = HashSet::new();
+        if let Some(user) = &issue.user {
+            participants.insert(user.login.clone());
+        }
+        for comment in &comments {
+            if let Some(user) = &comment.user {
+                participants.insert(user.login.clone());
+            }
+        }
+        Ok(signal_with_participants(participants))
+    }
+
+    /// Fetches PR comment, review, and file metadata without reading bodies, diffs, or patches.
+    async fn pull_request_signal_metadata(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr: &GitHubPullRequest,
+    ) -> Result<EventSignalMetadata, WatcherError> {
+        let comments = self
+            .client
+            .fetch_issue_comments(owner, repo, pr.number)
+            .await?;
+        let reviews = self
+            .client
+            .fetch_pull_request_reviews(owner, repo, pr.number)
+            .await?;
+        let files = self
+            .client
+            .fetch_pull_request_files(owner, repo, pr.number)
+            .await?;
+
+        let mut participants = HashSet::new();
+        if let Some(user) = &pr.user {
+            participants.insert(user.login.clone());
+        }
+        for comment in &comments {
+            if let Some(user) = &comment.user {
+                participants.insert(user.login.clone());
+            }
+        }
+        for review in &reviews {
+            if let Some(user) = &review.user {
+                participants.insert(user.login.clone());
+            }
+        }
+
+        let mut signal = signal_with_participants(participants);
+        add_file_scope(&mut signal, &files);
+        signal.review_count = reviews.len();
+        Ok(signal)
     }
 
     pub fn save_raw(
@@ -237,6 +394,79 @@ fn read_existing_raw_node_ids(path: &Path) -> HashSet<String> {
     ids
 }
 
+fn metadata_enrichment_budgets(issue_count: usize, pr_count: usize) -> (usize, usize) {
+    let total = issue_count + pr_count;
+    if total <= MAX_METADATA_ENRICHED_EVENTS {
+        return (issue_count, pr_count);
+    }
+
+    let target_issue_budget = MAX_METADATA_ENRICHED_EVENTS / 2;
+    let mut issue_budget = issue_count.min(target_issue_budget);
+    let mut pr_budget = pr_count.min(MAX_METADATA_ENRICHED_EVENTS - issue_budget);
+
+    if pr_budget == pr_count && issue_budget < issue_count {
+        issue_budget = issue_count.min(MAX_METADATA_ENRICHED_EVENTS - pr_budget);
+    } else if issue_budget == issue_count && pr_budget < pr_count {
+        pr_budget = pr_count.min(MAX_METADATA_ENRICHED_EVENTS - issue_budget);
+    }
+
+    (issue_budget, pr_budget)
+}
+
+fn log_metadata_budget(
+    issue_count: usize,
+    pr_count: usize,
+    issue_enrichment_limit: usize,
+    pr_enrichment_limit: usize,
+) {
+    let skipped_issues = issue_count.saturating_sub(issue_enrichment_limit);
+    let skipped_prs = pr_count.saturating_sub(pr_enrichment_limit);
+    if skipped_issues == 0 && skipped_prs == 0 {
+        return;
+    }
+
+    log::warn!(
+        "    - Metadata enrichment capped at {} event(s): {} issue(s) and {} pull request(s) use author-only fallback.",
+        MAX_METADATA_ENRICHED_EVENTS,
+        skipped_issues,
+        skipped_prs
+    );
+}
+
+fn issue_author_only_signal(issue: &GitHubIssue) -> EventSignalMetadata {
+    let mut participants = HashSet::new();
+    if let Some(user) = &issue.user {
+        participants.insert(user.login.clone());
+    }
+    signal_with_participants(participants)
+}
+
+fn pr_author_only_signal(pr: &GitHubPullRequest) -> EventSignalMetadata {
+    let mut participants = HashSet::new();
+    if let Some(user) = &pr.user {
+        participants.insert(user.login.clone());
+    }
+    signal_with_participants(participants)
+}
+
+fn signal_with_participants(participants: HashSet<String>) -> EventSignalMetadata {
+    let mut participants: Vec<String> = participants.into_iter().collect();
+    participants.sort();
+    EventSignalMetadata {
+        participant_count: participants.len(),
+        participants,
+        ..EventSignalMetadata::default()
+    }
+}
+
+fn add_file_scope(signal: &mut EventSignalMetadata, files: &[GitHubPullRequestFile]) {
+    signal.changed_files_count = files.len();
+    signal.changed_files = files.iter().map(|file| file.filename.clone()).collect();
+    signal.changed_files.sort();
+    signal.additions = files.iter().map(|file| file.additions).sum();
+    signal.deletions = files.iter().map(|file| file.deletions).sum();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +516,7 @@ mod tests {
             labels: vec![],
             updated_at: "2026-05-31T10:00:00Z".to_string(),
             html_url: "https://github.com/test/repo/pull/42".to_string(),
+            signal: EventSignalMetadata::default(),
         }];
         let new_events: Vec<&NormalizedEvent> = events
             .iter()
@@ -322,6 +553,7 @@ mod tests {
             labels: vec![],
             updated_at: "2026-05-31T11:00:00Z".to_string(),
             html_url: "https://github.com/test/repo/issues/2".to_string(),
+            signal: EventSignalMetadata::default(),
         }];
         let new_events: Vec<&NormalizedEvent> = events
             .iter()
@@ -344,6 +576,7 @@ mod tests {
                 labels: vec![],
                 updated_at: "2026-05-31T10:00:00Z".to_string(),
                 html_url: "https://github.com/test/repo/issues/1".to_string(),
+                signal: EventSignalMetadata::default(),
             },
             NormalizedEvent {
                 node_id: "N_dup".to_string(),
@@ -354,6 +587,7 @@ mod tests {
                 labels: vec![],
                 updated_at: "2026-05-31T10:00:00Z".to_string(),
                 html_url: "https://github.com/test/repo/issues/1".to_string(),
+                signal: EventSignalMetadata::default(),
             },
             NormalizedEvent {
                 node_id: "N_unique".to_string(),
@@ -364,6 +598,7 @@ mod tests {
                 labels: vec![],
                 updated_at: "2026-05-31T11:00:00Z".to_string(),
                 html_url: "https://github.com/test/repo/issues/2".to_string(),
+                signal: EventSignalMetadata::default(),
             },
         ];
 
@@ -376,5 +611,22 @@ mod tests {
         assert_eq!(deduped.len(), 2);
         assert_eq!(deduped[0].title, "First");
         assert_eq!(deduped[1].title, "Second");
+    }
+
+    #[test]
+    fn test_metadata_enrichment_budget_caps_large_runs() {
+        let (issue_budget, pr_budget) = metadata_enrichment_budgets(120, 120);
+
+        assert_eq!(issue_budget + pr_budget, MAX_METADATA_ENRICHED_EVENTS);
+        assert!(issue_budget > 0);
+        assert!(pr_budget > 0);
+    }
+
+    #[test]
+    fn test_metadata_enrichment_budget_uses_leftover_capacity() {
+        let (issue_budget, pr_budget) = metadata_enrichment_budgets(2, 100);
+
+        assert_eq!(issue_budget, 2);
+        assert_eq!(issue_budget + pr_budget, MAX_METADATA_ENRICHED_EVENTS);
     }
 }

@@ -15,7 +15,11 @@ Rules:
 - Use tiny, small, medium, or large for Scope.
 - Use high, medium, or low for Confidence; use low when only title/labels support the judgment.
 - Use read now, track later, ignore unless relevant, or candidate for deeper source review for Reader action.
-- Include the URL as the item link.
+- Include the URL as the item link in the Item cell using Markdown link format.
+- The Item cell must preserve the original GitHub title plus item number, for example `[Original pull request title #123](https://github.com/owner/repo/pull/123)` or `[Original issue title #456](https://github.com/owner/repo/issues/456)`.
+- If an original title contains square brackets, escape them inside the link text, for example `[\[Feature\] Add support for opus audio format #667](https://github.com/owner/repo/pull/667)`.
+- Important candidates should be marked read now or track later. Judge importance from labels, participant count, changed file paths, review count, and whether file paths indicate core code or core concepts.
+- Use participant and file-scope metadata only as ranking evidence. Do not quote or summarize comment bodies, review bodies, diffs, or patches.
 
 Do not describe changed files, diffs, implementation details, bodies, discussions, reviews, or CI results unless they are explicitly present in the provided metadata.
 

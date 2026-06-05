@@ -25,6 +25,7 @@ pub fn read_global_config() -> Result<GlobalConfig, WatcherError> {
             github_token: None,
             huggingface_token: None,
             llm: None,
+            notify: None,
         });
     }
     let content = fs::read_to_string(&path).map_err(|e| {
@@ -72,6 +73,7 @@ where
             github_token: None,
             huggingface_token: None,
             llm: None,
+            notify: None,
         }
     };
     updater(&mut config);

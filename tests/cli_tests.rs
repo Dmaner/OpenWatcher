@@ -37,6 +37,9 @@ mod tests {
         assert!(project_path
             .join("templates/translation_prompt.zh.md")
             .exists());
+        assert!(project_path
+            .join("templates/daily_report_reduce_prompt.md")
+            .exists());
 
         let config_content = fs::read_to_string(project_path.join("watcher.toml")).unwrap();
         assert!(config_content.contains("myproject"));
@@ -185,6 +188,123 @@ mod tests {
     }
 
     #[test]
+    fn test_run_help_includes_notification_and_cron() {
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("run")
+            .arg("--help")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("--noti <PROVIDER>"))
+            .stdout(predicate::str::contains("--cron <EXPR>"));
+    }
+
+    #[test]
+    fn test_config_set_feishu_writes_global_config() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("config")
+            .arg("set")
+            .arg("feishu")
+            .arg("--chat-id")
+            .arg("oc_test")
+            .arg("--as")
+            .arg("bot")
+            .env("HOME", &home)
+            .assert()
+            .success();
+
+        let config = fs::read_to_string(home.join(".watcher/config.toml")).unwrap();
+        assert!(config.contains("[notify.feishu]"));
+        assert!(config.contains("chat_id = \"oc_test\""));
+        assert!(config.contains("as = \"bot\""));
+    }
+
+    #[test]
+    fn test_config_set_feishu_writes_user_id_target() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("config")
+            .arg("set")
+            .arg("feishu")
+            .arg("--user-id")
+            .arg("ou_test")
+            .arg("--as")
+            .arg("bot")
+            .env("HOME", &home)
+            .assert()
+            .success();
+
+        let config = fs::read_to_string(home.join(".watcher/config.toml")).unwrap();
+        assert!(config.contains("[notify.feishu]"));
+        assert!(config.contains("user_id = \"ou_test\""));
+        assert!(!config.contains("chat_id ="));
+        assert!(config.contains("as = \"bot\""));
+    }
+
+    #[test]
+    fn test_config_set_feishu_rejects_missing_target() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("config")
+            .arg("set")
+            .arg("feishu")
+            .arg("--as")
+            .arg("bot")
+            .env("HOME", &home)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Set exactly one Feishu target"));
+    }
+
+    #[test]
+    fn test_config_set_feishu_rejects_multiple_targets() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("config")
+            .arg("set")
+            .arg("feishu")
+            .arg("--chat-id")
+            .arg("oc_test")
+            .arg("--user-id")
+            .arg("ou_test")
+            .arg("--as")
+            .arg("bot")
+            .env("HOME", &home)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "--chat-id and --user-id cannot be used together",
+            ));
+    }
+
+    #[test]
+    fn test_config_set_feishu_rejects_invalid_identity() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("config")
+            .arg("set")
+            .arg("feishu")
+            .arg("--chat-id")
+            .arg("oc_test")
+            .arg("--as")
+            .arg("admin")
+            .env("HOME", &home)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Invalid Feishu identity"));
+    }
+
+    #[test]
     fn test_run_rejects_reset_today_with_since() {
         let dir = TempDir::new().unwrap();
         let project_path = dir.path().join("testproj");
@@ -205,6 +325,79 @@ mod tests {
             .failure()
             .stderr(predicate::str::contains(
                 "--reset-today cannot be combined with --since",
+            ));
+    }
+
+    #[test]
+    fn test_run_rejects_notification_with_since() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("run")
+            .arg("--noti")
+            .arg("feishu")
+            .arg("--since")
+            .arg("2026-05-01")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "--noti cannot be combined with --since",
+            ));
+    }
+
+    #[test]
+    fn test_run_rejects_cron_with_time() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("run")
+            .arg("--cron")
+            .arg("0 0 * * *")
+            .arg("--time")
+            .arg("2d")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "--cron cannot be combined with --time",
+            ));
+    }
+
+    #[test]
+    fn test_run_rejects_invalid_notification_provider() {
+        let dir = TempDir::new().unwrap();
+        let project_path = dir.path().join("testproj");
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.arg("init")
+            .arg(project_path.display().to_string())
+            .assert()
+            .success();
+
+        let mut cmd = Command::cargo_bin("watcher").unwrap();
+        cmd.current_dir(&project_path)
+            .arg("run")
+            .arg("--noti")
+            .arg("slack")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Unsupported notification provider",
             ));
     }
 

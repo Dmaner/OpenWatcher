@@ -78,7 +78,7 @@ Following TDD philosophy, each criterion includes positive and negative tests fo
   - Negative Tests (expected to FAIL):
     - LLM API returns non-2xx → cursor NOT advanced per AC-6 Case C, delta preserved, exit code 5
     - LLM response is empty or malformed → cursor NOT advanced, error reported
-  - AC-7.1: Privacy-conscious prompting — only PR/Issue titles, numbers, labels, state, and timestamps are sent to the LLM. Full bodies and comments are stored locally in raw/ but NOT sent to the LLM provider. This is a hard privacy boundary for MVP.
+  - AC-7.1: Privacy-conscious prompting — only GitHub activity metadata is sent to the LLM: PR/Issue titles, numbers, labels, state, timestamps, URLs, participant usernames/counts, PR review counts, changed file paths, file counts, additions, and deletions. Issue bodies, PR bodies, comment bodies, review bodies, diffs, and patches are not deserialized, saved, or sent. This is a hard privacy boundary for MVP.
 
 - AC-8: Backfill Mode
   - Positive Tests (expected to PASS):

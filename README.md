@@ -154,7 +154,7 @@ Environment variables take precedence over config file values.
 
 ### LLM Data Sharing
 
-Watcher sends only PR/Issue **titles, numbers, labels, state, and timestamps** to the LLM provider for report generation. Full issue/PR bodies and comments are stored locally but are **never sent** to the LLM.
+Watcher sends GitHub activity metadata to the LLM provider for report generation: PR/Issue titles, numbers, labels, state, timestamps, URLs, participant usernames/counts, PR review counts, changed file paths, file counts, additions, and deletions. Watcher does **not** deserialize, save, or send issue bodies, PR bodies, comment bodies, review bodies, diffs, or patches.
 
 ## Requirements
 

@@ -6,7 +6,10 @@ use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::models::{GitHubIssue, GitHubPullRequest, WatcherError};
+use crate::models::{
+    GitHubIssue, GitHubIssueComment, GitHubPullRequest, GitHubPullRequestFile,
+    GitHubPullRequestReview, WatcherError,
+};
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_PRIMARY_RATE_LIMIT_AUTHENTICATED_PER_HOUR: u32 = 5_000;
@@ -101,6 +104,51 @@ impl GitHubClient {
             })
         })
         .await
+    }
+
+    pub async fn fetch_issue_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Vec<GitHubIssueComment>, WatcherError> {
+        let url = format!(
+            "{}/repos/{}/{}/issues/{}/comments?per_page=100",
+            self.base_url, owner, repo, issue_number
+        );
+        self.fetch_paginated::<GitHubIssueComment, _>(&url, None, |_| false)
+            .await
+            .map(|(items, _)| items)
+    }
+
+    pub async fn fetch_pull_request_reviews(
+        &self,
+        owner: &str,
+        repo: &str,
+        pull_number: u64,
+    ) -> Result<Vec<GitHubPullRequestReview>, WatcherError> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{}/reviews?per_page=100",
+            self.base_url, owner, repo, pull_number
+        );
+        self.fetch_paginated::<GitHubPullRequestReview, _>(&url, None, |_| false)
+            .await
+            .map(|(items, _)| items)
+    }
+
+    pub async fn fetch_pull_request_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        pull_number: u64,
+    ) -> Result<Vec<GitHubPullRequestFile>, WatcherError> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{}/files?per_page=100",
+            self.base_url, owner, repo, pull_number
+        );
+        self.fetch_paginated::<GitHubPullRequestFile, _>(&url, None, |_| false)
+            .await
+            .map(|(items, _)| items)
     }
 
     async fn fetch_paginated<T, F>(

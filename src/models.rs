@@ -7,6 +7,8 @@ pub struct GlobalConfig {
     pub huggingface_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify: Option<NotifyConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +17,22 @@ pub struct LlmConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotifyConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feishu: Option<FeishuNotifyConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeishuNotifyConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(rename = "as")]
+    pub as_identity: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +114,26 @@ pub struct NormalizedEvent {
     pub labels: Vec<String>,
     pub updated_at: String,
     pub html_url: String,
+    #[serde(default)]
+    pub signal: EventSignalMetadata,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EventSignalMetadata {
+    #[serde(default)]
+    pub participant_count: usize,
+    #[serde(default)]
+    pub participants: Vec<String>,
+    #[serde(default)]
+    pub changed_files_count: usize,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub review_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +150,8 @@ pub struct GitHubIssue {
     pub html_url: String,
     #[serde(default)]
     pub pull_request: Option<serde_json::Value>,
+    #[serde(default)]
+    pub user: Option<GitHubUser>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,11 +168,45 @@ pub struct GitHubPullRequest {
     #[serde(default)]
     pub merged_at: Option<String>,
     pub html_url: String,
+    #[serde(default)]
+    pub user: Option<GitHubUser>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubLabel {
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubUser {
+    pub login: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubIssueComment {
+    #[serde(default)]
+    pub user: Option<GitHubUser>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubPullRequestReview {
+    #[serde(default)]
+    pub user: Option<GitHubUser>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubPullRequestFile {
+    pub filename: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub changes: u64,
 }
 
 impl NormalizedEvent {
@@ -146,6 +220,7 @@ impl NormalizedEvent {
             labels: issue.labels.iter().map(|l| l.name.clone()).collect(),
             updated_at: issue.updated_at.clone(),
             html_url: issue.html_url.clone(),
+            signal: EventSignalMetadata::default(),
         }
     }
 
@@ -159,6 +234,7 @@ impl NormalizedEvent {
             labels: pr.labels.iter().map(|l| l.name.clone()).collect(),
             updated_at: pr.updated_at.clone(),
             html_url: pr.html_url.clone(),
+            signal: EventSignalMetadata::default(),
         }
     }
 }

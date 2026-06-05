@@ -261,6 +261,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "cron-lite"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cf5336d4be1855e650334452a37eedb4c62e67f0a9ab85e14144a67202b1daf"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+]
+
+[[package]]
 name = "deadpool"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1938,9 +1948,12 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "cron-lite",
+ "futures",
  "libc",
  "log",
  "predicates",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
